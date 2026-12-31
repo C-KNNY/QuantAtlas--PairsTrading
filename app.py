@@ -53,6 +53,13 @@ PRESET_MAP = {
     "SG Telcos/Transport: Z74.SI (Singtel) vs C6L.SI (SIA)": ("Z74.SI", "C6L.SI"),
 }
 
+qp = st.query_params
+qp_pair = qp.get("pair", "")
+if isinstance(qp_pair, str) and "-" in qp_pair:
+  qp_a, qp_b = [x.strip().upper() for x in qp_pair.split("-", 1)]
+else:
+  qp_a, qp_b = ("KO", "PEP")
+
 # --- 1. PAIR & CAPITAL INPUT BOX ---
 with st.container(border=True):
   st.subheader("1. Select Pair & Capital", anchor="1-select-pair-capital")
@@ -61,7 +68,7 @@ with st.container(border=True):
       "Quick Presets (or choose 'Custom' below):",
       ["Custom"] + list(PRESET_MAP.keys()),
   )
-  default_a, default_b = PRESET_MAP.get(preset, ("KO", "PEP"))
+  default_a, default_b = PRESET_MAP.get(preset, (qp_a or "KO", qp_b or "PEP"))
 
   col1, col2, col3, col4, col5 = st.columns([1.1, 1.1, 0.9, 0.9, 0.9])
   ticker_a = col1.text_input("Stock A Ticker", value=default_a).strip().upper()
@@ -139,6 +146,19 @@ def get_financials(ticker):
   except Exception:
     info = {}
   return t.income_stmt, t.balance_sheet, t.cashflow, info
+
+
+@st.cache_data(ttl=3600)
+def get_next_earnings_str(ticker):
+  try:
+    cal = yf.Ticker(ticker).calendar
+    if isinstance(cal, dict) and "Earnings Date" in cal and cal["Earnings Date"]:
+      return str(cal["Earnings Date"][0])[:10]
+    if hasattr(cal, "empty") and not cal.empty and "Earnings Date" in cal.index:
+      return str(cal.loc["Earnings Date"].iloc[0])[:10]
+  except Exception:
+    pass
+  return "N/A"
 
 
 def get_sector_peers(info, ticker_a, ticker_b):
@@ -369,6 +389,61 @@ def style_tier_df(df, meta_list, ticker_a, ticker_b, peer_medians, fin_a, fin_b)
   return df.style.apply(lambda _: styles, axis=None)
 
 
+@st.cache_data(ttl=3600)
+def compute_pair_stats_cached(ticker_a, ticker_b, lookback_period, include_peers):
+  data, usd_to_sgd = get_pair_data(ticker_a, ticker_b, lookback_period)
+  inc_a, bs_a, cf_a, info_a = get_financials(ticker_a)
+  inc_b, bs_b, cf_b, info_b = get_financials(ticker_b)
+
+  _, p_value, _ = coint(data["A"], data["B"])
+  model = sm.OLS(data["A"], sm.add_constant(data["B"])).fit()
+  hedge_ratio = float(model.params["B"])
+  spread = data["A"] - hedge_ratio * data["B"]
+  half_life_days = calculate_half_life(spread)
+  z_score = (spread - spread.rolling(30).mean()) / spread.rolling(30).std()
+
+  spread_vol_20 = float(spread.diff().rolling(20).std().iloc[-1])
+  spread_vol_60 = float(spread.diff().rolling(60).std().iloc[-1])
+  vol_ratio = (spread_vol_20 / spread_vol_60) if (pd.notna(spread_vol_20) and pd.notna(spread_vol_60) and spread_vol_60 > 0) else np.nan
+
+  try:
+    adf_pval = float(adfuller(spread.dropna())[1])
+  except Exception:
+    adf_pval = np.nan
+  roll_corr_30 = float(data["A"].pct_change().rolling(30).corr(data["B"].pct_change()).iloc[-1])
+
+  ratios_a = compute_tiered_ratios(inc_a, bs_a, cf_a, info_a)
+  ratios_b = compute_tiered_ratios(inc_b, bs_b, cf_b, info_b)
+  peer_medians = [np.nan] * len(ratios_a)
+  if include_peers:
+    peers, _ = get_sector_peers(info_a, ticker_a, ticker_b)
+    all_peer_vals = [[] for _ in range(len(ratios_a))]
+    for p_tick in peers:
+      if p_tick == ticker_a:
+        p_rats = ratios_a
+      elif p_tick == ticker_b:
+        p_rats = ratios_b
+      else:
+        p_inc, p_bs, p_cf, p_info = get_financials(p_tick)
+        p_rats = compute_tiered_ratios(p_inc, p_bs, p_cf, p_info)
+      for idx, item in enumerate(p_rats):
+        if pd.notna(item["val"]):
+          all_peer_vals[idx].append(item["val"])
+    peer_medians = [float(np.median(v)) if v else np.nan for v in all_peer_vals]
+
+  return {
+      "data": data, "usd_to_sgd": usd_to_sgd,
+      "inc_a": inc_a, "bs_a": bs_a, "cf_a": cf_a, "info_a": info_a,
+      "inc_b": inc_b, "bs_b": bs_b, "cf_b": cf_b, "info_b": info_b,
+      "p_value": float(p_value), "hedge_ratio": hedge_ratio,
+      "half_life_days": half_life_days, "z_score": z_score,
+      "adf_pval": adf_pval, "roll_corr_30": roll_corr_30,
+      "vol_ratio": vol_ratio,
+      "ratios_a": ratios_a, "ratios_b": ratios_b, "peer_medians": peer_medians,
+      "earn_a": get_next_earnings_str(ticker_a), "earn_b": get_next_earnings_str(ticker_b),
+  }
+
+
 def compute_valuation_snapshot(cf, info, r_disc=0.10, g_term=0.03):
   ocf = get_val(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 0)
   capex_raw = get_val(cf, ["Capital Expenditure"], 0)
@@ -380,7 +455,6 @@ def compute_valuation_snapshot(cf, info, r_disc=0.10, g_term=0.03):
   pe_trailing = info.get("trailingPE", np.nan)
   pe_forward = info.get("forwardPE", np.nan)
 
-  # Guard against yfinance returning dividendYield already in percentage units
   div_raw = info.get("dividendYield", np.nan)
   price = info.get("currentPrice") or info.get("regularMarketPrice", np.nan)
   if pd.notna(div_raw):
@@ -511,6 +585,71 @@ def format_stmt(df):
   return df_clean.map(lambda x: f"{x / 1e6:,.1f}M" if isinstance(x, (int, float)) and pd.notna(x) else x)
 
 
+# --- FRAGMENTS FOR SCOPED UI UPDATES ---
+@st.fragment
+def render_statements_fragment(ticker_a, ticker_b, bs_a, inc_a, cf_a, bs_b, inc_b, cf_b):
+  with st.expander(f"📂 Open Raw Statements ({ticker_a} vs {ticker_b})", expanded=False):
+    stmt_choice = st.radio("Statement:", ["Balance Sheet", "Income Statement", "Cash Flow Statement"], horizontal=True)
+    t1, t2 = st.tabs([f"{ticker_a}", f"{ticker_b}"])
+    t1.dataframe(format_stmt(bs_a if stmt_choice == "Balance Sheet" else inc_a if stmt_choice == "Income Statement" else cf_a), use_container_width=True)
+    t2.dataframe(format_stmt(bs_b if stmt_choice == "Balance Sheet" else inc_b if stmt_choice == "Income Statement" else cf_b), use_container_width=True)
+
+
+@st.fragment
+def render_valuation_fragment(ticker_a, ticker_b, cf_a, info_a, cf_b, info_b, ccy_a, ccy_b):
+  with st.container(border=True):
+    st.caption("Analyst targets are **context only**—never override Z-score mean-reversion exits.")
+    v1, v2 = st.columns(2)
+    r_disc = v1.slider("Illustrative Discount Rate (r)", 0.06, 0.16, 0.10, 0.005)
+    g_term = v2.slider("Illustrative Terminal Growth (g)", 0.00, 0.06, 0.03, 0.005)
+    snap_a = compute_valuation_snapshot(cf_a, info_a, r_disc, g_term)
+    snap_b = compute_valuation_snapshot(cf_b, info_b, r_disc, g_term)
+
+    val_df = pd.DataFrame([
+        {"Metric": "Trailing P/E", ticker_a: f"{snap_a['pe_trailing']:.1f}x" if pd.notna(snap_a["pe_trailing"]) else "N/A",
+         ticker_b: f"{snap_b['pe_trailing']:.1f}x" if pd.notna(snap_b["pe_trailing"]) else "N/A"},
+        {"Metric": "Forward P/E", ticker_a: f"{snap_a['pe_forward']:.1f}x" if pd.notna(snap_a["pe_forward"]) else "N/A",
+         ticker_b: f"{snap_b['pe_forward']:.1f}x" if pd.notna(snap_b["pe_forward"]) else "N/A"},
+        {"Metric": "FCF (OCF - CapEx)", ticker_a: f"{snap_a['fcf_m']:,.0f}M" if pd.notna(snap_a["fcf_m"]) else "N/A",
+         ticker_b: f"{snap_b['fcf_m']:,.0f}M" if pd.notna(snap_b["fcf_m"]) else "N/A"},
+        {"Metric": "FCF Yield", ticker_a: f"{snap_a['fcf_yield']:.1f}%" if pd.notna(snap_a["fcf_yield"]) else "N/A",
+         ticker_b: f"{snap_b['fcf_yield']:.1f}%" if pd.notna(snap_b["fcf_yield"]) else "N/A"},
+        {"Metric": "Dividend Yield", ticker_a: f"{snap_a['div_yield_pct']:.2f}%" if pd.notna(snap_a["div_yield_pct"]) else "N/A",
+         ticker_b: f"{snap_b['div_yield_pct']:.2f}%" if pd.notna(snap_b["div_yield_pct"]) else "N/A"},
+        {"Metric": "1-Stage FCF Sanity Upside", ticker_a: f"{snap_a['implied_upside_pct']:+.1f}%" if pd.notna(snap_a["implied_upside_pct"]) else "N/A",
+         ticker_b: f"{snap_b['implied_upside_pct']:+.1f}%" if pd.notna(snap_b["implied_upside_pct"]) else "N/A"},
+    ])
+    st.dataframe(val_df, use_container_width=True, hide_index=True)
+
+    p1, p2 = st.columns(2)
+    p1.plotly_chart(plot_price_target_bar(ticker_a, snap_a, ccy_a), use_container_width=True)
+    p2.plotly_chart(plot_price_target_bar(ticker_b, snap_b, ccy_b), use_container_width=True)
+
+    st.markdown("##### Analyst Consensus Summary (12-Month Context)")
+
+    def fmt_upside(pct):
+      if pd.isna(pct):
+        return "N/A"
+      return f"{pct:+.1f}%" + (" (essentially flat)" if abs(pct) < 1.5 else "")
+
+    def fmt_target(snap, ccy):
+      if pd.isna(snap["target_mean"]):
+        return "N/A"
+      if pd.notna(snap["target_low"]) and pd.notna(snap["target_high"]):
+        return f"{ccy} {snap['target_mean']:.2f} (Range: {snap['target_low']:.2f}–{snap['target_high']:.2f})"
+      return f"{ccy} {snap['target_mean']:.2f}"
+
+    name_a = f"{snap_a['short_name']} ({ticker_a})" if snap_a.get("short_name") else ticker_a
+    name_b = f"{snap_b['short_name']} ({ticker_b})" if snap_b.get("short_name") else ticker_b
+    st.dataframe(pd.DataFrame([
+        {"Metric": "Current Price", name_a: f"{ccy_a} {snap_a['price']:.2f}" if pd.notna(snap_a["price"]) else "N/A",
+         name_b: f"{ccy_b} {snap_b['price']:.2f}" if pd.notna(snap_b["price"]) else "N/A"},
+        {"Metric": "Street Consensus Target", name_a: fmt_target(snap_a, ccy_a), name_b: fmt_target(snap_b, ccy_b)},
+        {"Metric": "Implied 12-Month Upside", name_a: fmt_upside(snap_a["street_upside_pct"]), name_b: fmt_upside(snap_b["street_upside_pct"])},
+        {"Metric": "Consensus Rating", name_a: snap_a["rec_key"], name_b: snap_b["rec_key"]},
+    ]), use_container_width=True, hide_index=True)
+
+
 # --- 2. EXECUTION ENGINE (WITH SESSION PERSISTENCE) ---
 if run_btn:
   if not ticker_a or not ticker_b or ticker_a == ticker_b:
@@ -518,23 +657,20 @@ if run_btn:
     st.stop()
 
   with st.spinner(f"Fetching prices, statements, peers & news for {ticker_a} & {ticker_b}..."):
-    data, usd_to_sgd = get_pair_data(ticker_a, ticker_b, lookback)
-    inc_a, bs_a, cf_a, info_a = get_financials(ticker_a)
-    inc_b, bs_b, cf_b, info_b = get_financials(ticker_b)
+    stats = compute_pair_stats_cached(ticker_a, ticker_b, lookback, include_industry)
     news_a, sent_score_a = analyze_ticker_news(ticker_a)
     news_b, sent_score_b = analyze_ticker_news(ticker_b)
 
-  if len(data) < 60:
+  if len(stats["data"]) < 60:
     st.error("Not enough overlapping price data found. Check your ticker symbols (e.g., add '.SI' for SGX stocks).")
     st.stop()
 
+  st.query_params["pair"] = f"{ticker_a}-{ticker_b}"
   st.session_state["last_run"] = {
       "ticker_a": ticker_a, "ticker_b": ticker_b,
       "capital_sgd": capital_sgd, "fee_per_order": fee_per_order,
       "include_industry": include_industry, "allow_fractional": allow_fractional,
-      "data": data, "usd_to_sgd": usd_to_sgd,
-      "inc_a": inc_a, "bs_a": bs_a, "cf_a": cf_a, "info_a": info_a,
-      "inc_b": inc_b, "bs_b": bs_b, "cf_b": cf_b, "info_b": info_b,
+      "stats": stats,
       "news_a": news_a, "sent_score_a": sent_score_a,
       "news_b": news_b, "sent_score_b": sent_score_b,
   }
@@ -544,26 +680,19 @@ if run:
   ticker_a, ticker_b = run["ticker_a"], run["ticker_b"]
   capital_sgd, fee_per_order = run["capital_sgd"], run["fee_per_order"]
   include_industry, allow_fractional = run["include_industry"], run["allow_fractional"]
-  data, usd_to_sgd = run["data"], run["usd_to_sgd"]
-  inc_a, bs_a, cf_a, info_a = run["inc_a"], run["bs_a"], run["cf_a"], run["info_a"]
-  inc_b, bs_b, cf_b, info_b = run["inc_b"], run["bs_b"], run["cf_b"], run["info_b"]
+  stats = run["stats"]
+  data, usd_to_sgd = stats["data"], stats["usd_to_sgd"]
+  inc_a, bs_a, cf_a, info_a = stats["inc_a"], stats["bs_a"], stats["cf_a"], stats["info_a"]
+  inc_b, bs_b, cf_b, info_b = stats["inc_b"], stats["bs_b"], stats["cf_b"], stats["info_b"]
+  p_value, hedge_ratio = stats["p_value"], stats["hedge_ratio"]
+  half_life_days, z_score = stats["half_life_days"], stats["z_score"]
+  adf_pval, roll_corr_30, vol_ratio = stats["adf_pval"], stats["roll_corr_30"], stats["vol_ratio"]
+  ratios_a, ratios_b, peer_medians = stats["ratios_a"], stats["ratios_b"], stats["peer_medians"]
   news_a, sent_score_a = run["news_a"], run["sent_score_a"]
   news_b, sent_score_b = run["news_b"], run["sent_score_b"]
 
-  _, p_value, _ = coint(data["A"], data["B"])
-  model = sm.OLS(data["A"], sm.add_constant(data["B"])).fit()
-  hedge_ratio = float(model.params["B"])
-  spread = data["A"] - hedge_ratio * data["B"]
-  half_life_days = calculate_half_life(spread)
-  z_score = (spread - spread.rolling(30).mean()) / spread.rolling(30).std()
   latest_z = float(z_score.iloc[-1])
   price_a, price_b = float(data["A"].iloc[-1]), float(data["B"].iloc[-1])
-
-  try:
-    adf_pval = float(adfuller(spread.dropna())[1])
-  except Exception:
-    adf_pval = np.nan
-  roll_corr_30 = float(data["A"].pct_change().rolling(30).corr(data["B"].pct_change()).iloc[-1])
 
   ccy_a, period_a = get_statement_meta(inc_a, info_a)
   ccy_b, period_b = get_statement_meta(inc_b, info_b)
@@ -571,9 +700,9 @@ if run:
   fin_b = is_fin_or_reit(ticker_b, info_b)
 
   st.caption(
-      f"Data check — **{ticker_a}**: {ccy_a} (FY {period_a}) • "
-      f"**{ticker_b}**: {ccy_b} (FY {period_b}) • "
-      f"ADF spread p={adf_pval:.3f} • 30d return corr={roll_corr_30:.2f}"
+      f"Data check — **{ticker_a}**: {ccy_a} (FY {period_a}, next earn: {stats['earn_a']}) • "
+      f"**{ticker_b}**: {ccy_b} (FY {period_b}, next earn: {stats['earn_b']}) • "
+      f"ADF p={adf_pval:.3f} • 30d corr={roll_corr_30:.2f} • Vol ratio (20/60d)={vol_ratio:.2f}"
   )
   if ccy_a != ccy_b:
     st.warning(f"⚠️ **Reporting Currency Mismatch:** {ticker_a} reports in {ccy_a} and {ticker_b} in {ccy_b}.")
@@ -609,8 +738,10 @@ if run:
   if pd.notna(half_life_days) and 1 <= half_life_days <= 180:
     hl_rounded = int(round(half_life_days))
     hold_text, hl_metric = f"~{hl_rounded} to {hl_rounded * 2} trading days", f"~{hl_rounded} days"
+    max_hold_note = f"Time-stop: ~{hl_rounded * 2} trading days"
   else:
     hold_text, hl_metric = "Unpredictable (drifting)", "N/A"
+    max_hold_note = "Time-stop: N/A"
 
   with st.container(border=True):
     m1, m2, m3, m4, m5 = st.columns(5)
@@ -620,7 +751,7 @@ if run:
     m4.metric("Net Budget", f"S${net_capital_sgd:.0f} ({currency_sym}{net_deployable_cap:.2f})")
     m5.metric("Total Friction Hurdle", f"{currency_sym}{total_friction:.2f} ({hurdle_pct:.1f}%)")
 
-    b_fee, b_calc, b_status = st.columns([1.15, 1.0, 2.85])
+    b_fee, b_calc, b_dl, b_status = st.columns([1.05, 0.95, 1.05, 1.95])
     if b_fee.button("Round-Trip Fee", use_container_width=True):
       st.session_state["show_fee_breakdown"] = not st.session_state["show_fee_breakdown"]
 
@@ -650,10 +781,23 @@ if run:
         st.session_state["use_custom_rt_fee"] = False
         st.rerun()
 
+    memo_csv = pd.DataFrame([{
+        "pair": f"{ticker_a}/{ticker_b}",
+        "coint_p": round(p_value, 4),
+        "adf_p": round(adf_pval, 4) if pd.notna(adf_pval) else None,
+        "z_score": round(latest_z, 2),
+        "half_life_days": round(half_life_days, 1) if pd.notna(half_life_days) else None,
+        "vol_ratio_20_60": round(vol_ratio, 2) if pd.notna(vol_ratio) else None,
+        "friction_hurdle_pct": round(hurdle_pct, 2),
+        "next_earn_a": stats["earn_a"],
+        "next_earn_b": stats["earn_b"],
+    }]).to_csv(index=False)
+    b_dl.download_button("Export CSV", memo_csv, file_name=f"{ticker_a}_{ticker_b}_triage.csv", use_container_width=True)
+
     if st.session_state["use_custom_rt_fee"]:
       b_status.success(f"Custom friction priced in: {currency_sym}{round_trip_fees:.2f} RT + {currency_sym}{borrow_cost:.2f} borrow")
     else:
-      b_status.caption("Using default 4-leg fee estimate. Click Calculator to price in FX, bps, or short borrow.")
+      b_status.caption("Default 4-leg fee estimate. Use Calculator to price in FX, bps, or borrow.")
 
     if st.session_state["show_fee_breakdown"]:
       st.info(f"RT Orders: {currency_sym}{round_trip_fees:.2f} • Borrow: {currency_sym}{borrow_cost:.2f} • Gross: {currency_sym}{gross_deployable_cap:.2f} → Net: {currency_sym}{net_deployable_cap:.2f}")
@@ -662,7 +806,9 @@ if run:
     if hurdle_pct > 2.0:
       st.warning(f"💸 **High Fee Drag ({hurdle_pct:.1f}%):** Spread must revert > {hurdle_pct:.1f}% to break even.")
     if p_value >= 0.05:
-      st.warning(f"⚠️ **Weak Cointegration (p = {p_value:.3f}):** Treat sizing as paper-trading context.")
+      st.warning(f"⚠️ **Weak Cointegration (p = {p_value:.3f}):** Screening/paper context only.")
+    if pd.notna(vol_ratio) and vol_ratio >= 1.5:
+      st.warning(f"⚡ **Volatility Spike ({vol_ratio:.2f}x):** 20d spread vol is elevated vs 60d; consider smaller size.")
 
     if latest_z >= 0:
       short_tick, long_tick = ticker_a, ticker_b
@@ -684,30 +830,11 @@ if run:
     with b2:
       st.error(f"### 2️⃣ SHORT (Sell) {short_tick}\n* **Amount:** S${short_sgd:.2f} ({currency_sym}{short_ccy:.2f})\n* **Qty:** ~{qty_fmt.format(short_sh)} @ {currency_sym}{short_px:.2f}")
     with b3:
-      st.warning(f"### 3️⃣ HOLD & EXIT\n* **Hold:** {hold_text}\n* **TP:** 0.0σ • **SL:** ±3.5σ")
+      st.warning(f"### 3️⃣ HOLD & EXIT\n* **Hold:** {hold_text}\n* **TP:** 0.0σ • **SL:** ±3.5σ • **{max_hold_note}**")
 
   # --- 3. TIERED FUNDAMENTAL SCHEDULES ---
   st.subheader("3. Fundamental Health Schedules (By Priority Tier)", anchor="3-fundamental-health-schedules-by-priority-tier")
   st.caption("Legend: 🟢 Healthy / Outperforming • ⚪ Neutral / Peer-Inline / N/A • 🔴 Stress / Lagging (banks & REITs guarded).")
-
-  ratios_a = compute_tiered_ratios(inc_a, bs_a, cf_a, info_a)
-  ratios_b = compute_tiered_ratios(inc_b, bs_b, cf_b, info_b)
-  peer_medians = [np.nan] * len(ratios_a)
-  if include_industry:
-    peers, _ = get_sector_peers(info_a, ticker_a, ticker_b)
-    all_peer_vals = [[] for _ in range(len(ratios_a))]
-    for p_tick in peers:
-      if p_tick == ticker_a:
-        p_rats = ratios_a
-      elif p_tick == ticker_b:
-        p_rats = ratios_b
-      else:
-        p_inc, p_bs, p_cf, p_info = get_financials(p_tick)
-        p_rats = compute_tiered_ratios(p_inc, p_bs, p_cf, p_info)
-      for idx, item in enumerate(p_rats):
-        if pd.notna(item["val"]):
-          all_peer_vals[idx].append(item["val"])
-    peer_medians = [float(np.median(v)) if v else np.nan for v in all_peer_vals]
 
   for tier_key in [
       "Tier 1: Distress & Solvency",
@@ -761,11 +888,7 @@ if run:
 
   # --- 5. HISTORICAL STATEMENTS ---
   st.subheader("5. Historical Financial Statements Explorer", anchor="5-historical-financial-statements-explorer")
-  with st.expander(f"📂 Open Raw Statements ({ticker_a} vs {ticker_b})", expanded=False):
-    stmt_choice = st.radio("Statement:", ["Balance Sheet", "Income Statement", "Cash Flow Statement"], horizontal=True)
-    t1, t2 = st.tabs([f"{ticker_a}", f"{ticker_b}"])
-    t1.dataframe(format_stmt(bs_a if stmt_choice == "Balance Sheet" else inc_a if stmt_choice == "Income Statement" else cf_a), use_container_width=True)
-    t2.dataframe(format_stmt(bs_b if stmt_choice == "Balance Sheet" else inc_b if stmt_choice == "Income Statement" else cf_b), use_container_width=True)
+  render_statements_fragment(ticker_a, ticker_b, bs_a, inc_a, cf_a, bs_b, inc_b, cf_b)
 
   # --- 6. Z-SCORE CHART ---
   st.subheader("6. Rolling 30-Day Spread Z-Score", anchor="6-rolling-30-day-spread-z-score")
@@ -779,57 +902,7 @@ if run:
 
   # --- 7. VALUATION, IMPLIED EXPECTATIONS & TARGET CONTEXT (AFTER Z-SCORE) ---
   st.subheader("7. Valuation, Implied Expectations & Target Context", anchor="7-valuation-implied-expectations-targets")
-  with st.container(border=True):
-    st.caption("Analyst targets are **context only**—never override Z-score mean-reversion exits.")
-    v1, v2 = st.columns(2)
-    r_disc = v1.slider("Illustrative Discount Rate (r)", 0.06, 0.16, 0.10, 0.005)
-    g_term = v2.slider("Illustrative Terminal Growth (g)", 0.00, 0.06, 0.03, 0.005)
-    snap_a = compute_valuation_snapshot(cf_a, info_a, r_disc, g_term)
-    snap_b = compute_valuation_snapshot(cf_b, info_b, r_disc, g_term)
-
-    val_df = pd.DataFrame([
-        {"Metric": "Trailing P/E", ticker_a: f"{snap_a['pe_trailing']:.1f}x" if pd.notna(snap_a["pe_trailing"]) else "N/A",
-         ticker_b: f"{snap_b['pe_trailing']:.1f}x" if pd.notna(snap_b["pe_trailing"]) else "N/A"},
-        {"Metric": "Forward P/E", ticker_a: f"{snap_a['pe_forward']:.1f}x" if pd.notna(snap_a["pe_forward"]) else "N/A",
-         ticker_b: f"{snap_b['pe_forward']:.1f}x" if pd.notna(snap_b["pe_forward"]) else "N/A"},
-        {"Metric": "FCF (OCF - CapEx)", ticker_a: f"{snap_a['fcf_m']:,.0f}M" if pd.notna(snap_a["fcf_m"]) else "N/A",
-         ticker_b: f"{snap_b['fcf_m']:,.0f}M" if pd.notna(snap_b["fcf_m"]) else "N/A"},
-        {"Metric": "FCF Yield", ticker_a: f"{snap_a['fcf_yield']:.1f}%" if pd.notna(snap_a["fcf_yield"]) else "N/A",
-         ticker_b: f"{snap_b['fcf_yield']:.1f}%" if pd.notna(snap_b["fcf_yield"]) else "N/A"},
-        {"Metric": "Dividend Yield", ticker_a: f"{snap_a['div_yield_pct']:.2f}%" if pd.notna(snap_a["div_yield_pct"]) else "N/A",
-         ticker_b: f"{snap_b['div_yield_pct']:.2f}%" if pd.notna(snap_b["div_yield_pct"]) else "N/A"},
-        {"Metric": "1-Stage FCF Sanity Upside", ticker_a: f"{snap_a['implied_upside_pct']:+.1f}%" if pd.notna(snap_a["implied_upside_pct"]) else "N/A",
-         ticker_b: f"{snap_b['implied_upside_pct']:+.1f}%" if pd.notna(snap_b["implied_upside_pct"]) else "N/A"},
-    ])
-    st.dataframe(val_df, use_container_width=True, hide_index=True)
-
-    p1, p2 = st.columns(2)
-    p1.plotly_chart(plot_price_target_bar(ticker_a, snap_a, ccy_a), use_container_width=True)
-    p2.plotly_chart(plot_price_target_bar(ticker_b, snap_b, ccy_b), use_container_width=True)
-
-    st.markdown("##### Analyst Consensus Summary (12-Month Context)")
-
-    def fmt_upside(pct):
-      if pd.isna(pct):
-        return "N/A"
-      return f"{pct:+.1f}%" + (" (essentially flat)" if abs(pct) < 1.5 else "")
-
-    def fmt_target(snap, ccy):
-      if pd.isna(snap["target_mean"]):
-        return "N/A"
-      if pd.notna(snap["target_low"]) and pd.notna(snap["target_high"]):
-        return f"{ccy} {snap['target_mean']:.2f} (Range: {snap['target_low']:.2f}–{snap['target_high']:.2f})"
-      return f"{ccy} {snap['target_mean']:.2f}"
-
-    name_a = f"{snap_a['short_name']} ({ticker_a})" if snap_a.get("short_name") else ticker_a
-    name_b = f"{snap_b['short_name']} ({ticker_b})" if snap_b.get("short_name") else ticker_b
-    st.dataframe(pd.DataFrame([
-        {"Metric": "Current Price", name_a: f"{ccy_a} {snap_a['price']:.2f}" if pd.notna(snap_a["price"]) else "N/A",
-         name_b: f"{ccy_b} {snap_b['price']:.2f}" if pd.notna(snap_b["price"]) else "N/A"},
-        {"Metric": "Street Consensus Target", name_a: fmt_target(snap_a, ccy_a), name_b: fmt_target(snap_b, ccy_b)},
-        {"Metric": "Implied 12-Month Upside", name_a: fmt_upside(snap_a["street_upside_pct"]), name_b: fmt_upside(snap_b["street_upside_pct"])},
-        {"Metric": "Consensus Rating", name_a: snap_a["rec_key"], name_b: snap_b["rec_key"]},
-    ]), use_container_width=True, hide_index=True)
+  render_valuation_fragment(ticker_a, ticker_b, cf_a, info_a, cf_b, info_b, ccy_a, ccy_b)
 
   # --- 8. SENTIMENT ---
   st.subheader("8. Overall Market Sentiment & News Breakdown", anchor="8-overall-market-sentiment-news-breakdown")
