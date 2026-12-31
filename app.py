@@ -588,66 +588,93 @@ def format_stmt(df):
 # --- FRAGMENTS FOR SCOPED UI UPDATES ---
 @st.fragment
 def render_statements_fragment(ticker_a, ticker_b, bs_a, inc_a, cf_a, bs_b, inc_b, cf_b):
-  with st.expander(f"📂 Open Raw Statements ({ticker_a} vs {ticker_b})", expanded=False):
-    stmt_choice = st.radio("Statement:", ["Balance Sheet", "Income Statement", "Cash Flow Statement"], horizontal=True)
-    t1, t2 = st.tabs([f"{ticker_a}", f"{ticker_b}"])
-    t1.dataframe(format_stmt(bs_a if stmt_choice == "Balance Sheet" else inc_a if stmt_choice == "Income Statement" else cf_a), use_container_width=True)
-    t2.dataframe(format_stmt(bs_b if stmt_choice == "Balance Sheet" else inc_b if stmt_choice == "Income Statement" else cf_b), use_container_width=True)
+  try:
+    with st.expander(f"📂 Open Raw Statements ({ticker_a} vs {ticker_b})", expanded=False):
+      stmt_choice = st.radio(
+          "Statement:",
+          ["Balance Sheet", "Income Statement", "Cash Flow Statement"],
+          horizontal=True,
+          key=f"stmt_radio_{ticker_a}_{ticker_b}",
+      )
+      t1, t2 = st.tabs([f"{ticker_a}", f"{ticker_b}"])
+      t1.dataframe(format_stmt(bs_a if stmt_choice == "Balance Sheet" else inc_a if stmt_choice == "Income Statement" else cf_a), use_container_width=True)
+      t2.dataframe(format_stmt(bs_b if stmt_choice == "Balance Sheet" else inc_b if stmt_choice == "Income Statement" else cf_b), use_container_width=True)
+  except Exception as exc:
+    st.warning(f"Statements fragment unavailable: {exc}")
 
 
 @st.fragment
 def render_valuation_fragment(ticker_a, ticker_b, cf_a, info_a, cf_b, info_b, ccy_a, ccy_b):
-  with st.container(border=True):
-    st.caption("Analyst targets are **context only**—never override Z-score mean-reversion exits.")
-    v1, v2 = st.columns(2)
-    r_disc = v1.slider("Illustrative Discount Rate (r)", 0.06, 0.16, 0.10, 0.005)
-    g_term = v2.slider("Illustrative Terminal Growth (g)", 0.00, 0.06, 0.03, 0.005)
-    snap_a = compute_valuation_snapshot(cf_a, info_a, r_disc, g_term)
-    snap_b = compute_valuation_snapshot(cf_b, info_b, r_disc, g_term)
+  try:
+    with st.container(border=True):
+      st.caption("Analyst targets are **context only**—never override Z-score mean-reversion exits.")
+      v1, v2 = st.columns(2)
+      r_disc = v1.slider(
+          "Illustrative Discount Rate (r)",
+          0.06, 0.16, 0.10, 0.005,
+          key=f"r_disc_{ticker_a}_{ticker_b}",
+      )
+      g_term = v2.slider(
+          "Illustrative Terminal Growth (g)",
+          0.00, 0.06, 0.03, 0.005,
+          key=f"g_term_{ticker_a}_{ticker_b}",
+      )
+      snap_a = compute_valuation_snapshot(cf_a, info_a, r_disc, g_term)
+      snap_b = compute_valuation_snapshot(cf_b, info_b, r_disc, g_term)
 
-    val_df = pd.DataFrame([
-        {"Metric": "Trailing P/E", ticker_a: f"{snap_a['pe_trailing']:.1f}x" if pd.notna(snap_a["pe_trailing"]) else "N/A",
-         ticker_b: f"{snap_b['pe_trailing']:.1f}x" if pd.notna(snap_b["pe_trailing"]) else "N/A"},
-        {"Metric": "Forward P/E", ticker_a: f"{snap_a['pe_forward']:.1f}x" if pd.notna(snap_a["pe_forward"]) else "N/A",
-         ticker_b: f"{snap_b['pe_forward']:.1f}x" if pd.notna(snap_b["pe_forward"]) else "N/A"},
-        {"Metric": "FCF (OCF - CapEx)", ticker_a: f"{snap_a['fcf_m']:,.0f}M" if pd.notna(snap_a["fcf_m"]) else "N/A",
-         ticker_b: f"{snap_b['fcf_m']:,.0f}M" if pd.notna(snap_b["fcf_m"]) else "N/A"},
-        {"Metric": "FCF Yield", ticker_a: f"{snap_a['fcf_yield']:.1f}%" if pd.notna(snap_a["fcf_yield"]) else "N/A",
-         ticker_b: f"{snap_b['fcf_yield']:.1f}%" if pd.notna(snap_b["fcf_yield"]) else "N/A"},
-        {"Metric": "Dividend Yield", ticker_a: f"{snap_a['div_yield_pct']:.2f}%" if pd.notna(snap_a["div_yield_pct"]) else "N/A",
-         ticker_b: f"{snap_b['div_yield_pct']:.2f}%" if pd.notna(snap_b["div_yield_pct"]) else "N/A"},
-        {"Metric": "1-Stage FCF Sanity Upside", ticker_a: f"{snap_a['implied_upside_pct']:+.1f}%" if pd.notna(snap_a["implied_upside_pct"]) else "N/A",
-         ticker_b: f"{snap_b['implied_upside_pct']:+.1f}%" if pd.notna(snap_b["implied_upside_pct"]) else "N/A"},
-    ])
-    st.dataframe(val_df, use_container_width=True, hide_index=True)
+      val_df = pd.DataFrame([
+          {"Metric": "Trailing P/E", ticker_a: f"{snap_a['pe_trailing']:.1f}x" if pd.notna(snap_a["pe_trailing"]) else "N/A",
+           ticker_b: f"{snap_b['pe_trailing']:.1f}x" if pd.notna(snap_b["pe_trailing"]) else "N/A"},
+          {"Metric": "Forward P/E", ticker_a: f"{snap_a['pe_forward']:.1f}x" if pd.notna(snap_a["pe_forward"]) else "N/A",
+           ticker_b: f"{snap_b['pe_forward']:.1f}x" if pd.notna(snap_b["pe_forward"]) else "N/A"},
+          {"Metric": "FCF (OCF - CapEx)", ticker_a: f"{snap_a['fcf_m']:,.0f}M" if pd.notna(snap_a["fcf_m"]) else "N/A",
+           ticker_b: f"{snap_b['fcf_m']:,.0f}M" if pd.notna(snap_b["fcf_m"]) else "N/A"},
+          {"Metric": "FCF Yield", ticker_a: f"{snap_a['fcf_yield']:.1f}%" if pd.notna(snap_a["fcf_yield"]) else "N/A",
+           ticker_b: f"{snap_b['fcf_yield']:.1f}%" if pd.notna(snap_b["fcf_yield"]) else "N/A"},
+          {"Metric": "Dividend Yield", ticker_a: f"{snap_a['div_yield_pct']:.2f}%" if pd.notna(snap_a["div_yield_pct"]) else "N/A",
+           ticker_b: f"{snap_b['div_yield_pct']:.2f}%" if pd.notna(snap_b["div_yield_pct"]) else "N/A"},
+          {"Metric": "1-Stage FCF Sanity Upside", ticker_a: f"{snap_a['implied_upside_pct']:+.1f}%" if pd.notna(snap_a["implied_upside_pct"]) else "N/A",
+           ticker_b: f"{snap_b['implied_upside_pct']:+.1f}%" if pd.notna(snap_b["implied_upside_pct"]) else "N/A"},
+      ])
+      st.dataframe(val_df, use_container_width=True, hide_index=True)
 
-    p1, p2 = st.columns(2)
-    p1.plotly_chart(plot_price_target_bar(ticker_a, snap_a, ccy_a), use_container_width=True)
-    p2.plotly_chart(plot_price_target_bar(ticker_b, snap_b, ccy_b), use_container_width=True)
+      p1, p2 = st.columns(2)
+      p1.plotly_chart(
+          plot_price_target_bar(ticker_a, snap_a, ccy_a),
+          use_container_width=True,
+          key=f"price_target_bar_{ticker_a}_{ticker_b}_a",
+      )
+      p2.plotly_chart(
+          plot_price_target_bar(ticker_b, snap_b, ccy_b),
+          use_container_width=True,
+          key=f"price_target_bar_{ticker_a}_{ticker_b}_b",
+      )
 
-    st.markdown("##### Analyst Consensus Summary (12-Month Context)")
+      st.markdown("##### Analyst Consensus Summary (12-Month Context)")
 
-    def fmt_upside(pct):
-      if pd.isna(pct):
-        return "N/A"
-      return f"{pct:+.1f}%" + (" (essentially flat)" if abs(pct) < 1.5 else "")
+      def fmt_upside(pct):
+        if pd.isna(pct):
+          return "N/A"
+        return f"{pct:+.1f}%" + (" (essentially flat)" if abs(pct) < 1.5 else "")
 
-    def fmt_target(snap, ccy):
-      if pd.isna(snap["target_mean"]):
-        return "N/A"
-      if pd.notna(snap["target_low"]) and pd.notna(snap["target_high"]):
-        return f"{ccy} {snap['target_mean']:.2f} (Range: {snap['target_low']:.2f}–{snap['target_high']:.2f})"
-      return f"{ccy} {snap['target_mean']:.2f}"
+      def fmt_target(snap, ccy):
+        if pd.isna(snap["target_mean"]):
+          return "N/A"
+        if pd.notna(snap["target_low"]) and pd.notna(snap["target_high"]):
+          return f"{ccy} {snap['target_mean']:.2f} (Range: {snap['target_low']:.2f}–{snap['target_high']:.2f})"
+        return f"{ccy} {snap['target_mean']:.2f}"
 
-    name_a = f"{snap_a['short_name']} ({ticker_a})" if snap_a.get("short_name") else ticker_a
-    name_b = f"{snap_b['short_name']} ({ticker_b})" if snap_b.get("short_name") else ticker_b
-    st.dataframe(pd.DataFrame([
-        {"Metric": "Current Price", name_a: f"{ccy_a} {snap_a['price']:.2f}" if pd.notna(snap_a["price"]) else "N/A",
-         name_b: f"{ccy_b} {snap_b['price']:.2f}" if pd.notna(snap_b["price"]) else "N/A"},
-        {"Metric": "Street Consensus Target", name_a: fmt_target(snap_a, ccy_a), name_b: fmt_target(snap_b, ccy_b)},
-        {"Metric": "Implied 12-Month Upside", name_a: fmt_upside(snap_a["street_upside_pct"]), name_b: fmt_upside(snap_b["street_upside_pct"])},
-        {"Metric": "Consensus Rating", name_a: snap_a["rec_key"], name_b: snap_b["rec_key"]},
-    ]), use_container_width=True, hide_index=True)
+      name_a = f"{snap_a['short_name']} ({ticker_a})" if snap_a.get("short_name") else ticker_a
+      name_b = f"{snap_b['short_name']} ({ticker_b})" if snap_b.get("short_name") else ticker_b
+      st.dataframe(pd.DataFrame([
+          {"Metric": "Current Price", name_a: f"{ccy_a} {snap_a['price']:.2f}" if pd.notna(snap_a["price"]) else "N/A",
+           name_b: f"{ccy_b} {snap_b['price']:.2f}" if pd.notna(snap_b["price"]) else "N/A"},
+          {"Metric": "Street Consensus Target", name_a: fmt_target(snap_a, ccy_a), name_b: fmt_target(snap_b, ccy_b)},
+          {"Metric": "Implied 12-Month Upside", name_a: fmt_upside(snap_a["street_upside_pct"]), name_b: fmt_upside(snap_b["street_upside_pct"])},
+          {"Metric": "Consensus Rating", name_a: snap_a["rec_key"], name_b: snap_b["rec_key"]},
+      ]), use_container_width=True, hide_index=True)
+  except Exception as exc:
+    st.warning(f"Valuation fragment unavailable: {exc}")
 
 
 # --- 2. EXECUTION ENGINE (WITH SESSION PERSISTENCE) ---
@@ -792,7 +819,13 @@ if run:
         "next_earn_a": stats["earn_a"],
         "next_earn_b": stats["earn_b"],
     }]).to_csv(index=False)
-    b_dl.download_button("Export CSV", memo_csv, file_name=f"{ticker_a}_{ticker_b}_triage.csv", use_container_width=True)
+    b_dl.download_button(
+        "Export CSV",
+        memo_csv,
+        file_name=f"{ticker_a}_{ticker_b}_triage.csv",
+        use_container_width=True,
+        key=f"export_csv_{ticker_a}_{ticker_b}",
+    )
 
     if st.session_state["use_custom_rt_fee"]:
       b_status.success(f"Custom friction priced in: {currency_sym}{round_trip_fees:.2f} RT + {currency_sym}{borrow_cost:.2f} borrow")
@@ -898,7 +931,7 @@ if run:
   fig.add_hline(y=-2.0, line_dash="dash", line_color="#0F9D58", annotation_text="-2.0σ")
   fig.add_hline(y=0.0, line_dash="dot", line_color="gray")
   fig.update_layout(height=320, margin=dict(l=20, r=20, t=20, b=20), yaxis_title="σ")
-  st.plotly_chart(fig, use_container_width=True)
+  st.plotly_chart(fig, use_container_width=True, key=f"zscore_chart_{ticker_a}_{ticker_b}")
 
   # --- 7. VALUATION, IMPLIED EXPECTATIONS & TARGET CONTEXT (AFTER Z-SCORE) ---
   st.subheader("7. Valuation, Implied Expectations & Target Context", anchor="7-valuation-implied-expectations-targets")
@@ -923,3 +956,5 @@ if run:
         st.write("No recent headlines found.")
       for tag, title, link in items:
         st.markdown(f"- **{tag}** — [{title}]({link})")
+
+          
