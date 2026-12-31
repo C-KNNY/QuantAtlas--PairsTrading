@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import statsmodels.api as sm
-from statsmodels.tsa.stattools import coint
+from statsmodels.tsa.stattools import adfuller, coint
 import streamlit as st
 import yfinance as yf
 
@@ -12,7 +12,6 @@ st.set_page_config(
 )
 st.title("📊 Pairs Arbitrage & Fundamental Screener")
 
-# Clickable Table of Contents (jumps directly to section anchors below)
 st.markdown(
     "**Jump to:** "
     "[1. Pair & Capital](#1-select-pair-capital) • "
@@ -21,8 +20,38 @@ st.markdown(
     "[4. Forward Projections](#4-1-year-forward-financial-projections) • "
     "[5. Historical Statements](#5-historical-financial-statements-explorer) • "
     "[6. Z-Score Chart](#6-rolling-30-day-spread-z-score) • "
-    "[7. Market Sentiment](#7-overall-market-sentiment-news-breakdown)"
+    "[7. Valuation & Targets](#7-valuation-implied-expectations-targets) • "
+    "[8. Market Sentiment](#8-overall-market-sentiment-news-breakdown)"
 )
+
+# --- PRESET CATALOG ---
+PRESET_MAP = {
+    # US Consumer & Retail
+    "US Beverages: KO vs PEP": ("KO", "PEP"),
+    "US Home Improvement: HD vs LOW": ("HD", "LOW"),
+    "US Big-Box Retail: WMT vs TGT": ("WMT", "TGT"),
+    "US Quick-Service Food: MCD vs YUM": ("MCD", "YUM"),
+    # US Financials & Payments
+    "US Payments: V vs MA": ("V", "MA"),
+    "US Investment Banks: JPM vs BAC": ("JPM", "BAC"),
+    # US Tech & Semis
+    "US Chips (AI/GPU): NVDA vs AMD": ("NVDA", "AMD"),
+    "US Enterprise Software: MSFT vs ORCL": ("MSFT", "ORCL"),
+    "US Foundries/Semi Equip: LRCX vs KLAC": ("LRCX", "KLAC"),
+    # US Industrials, Freight & Energy
+    "US Rail Freight: UNP vs CSX": ("UNP", "CSX"),
+    "US Parcel Logistics: UPS vs FDX": ("UPS", "FDX"),
+    "US Energy Majors: XOM vs CVX": ("XOM", "CVX"),
+    # US Healthcare & Telecom
+    "US Pharma: JNJ vs PFE": ("JNJ", "PFE"),
+    "US Telecom: T vs VZ": ("T", "VZ"),
+    # Singapore (SGX)
+    "SG Banks: D05.SI (DBS) vs O39.SI (OCBC)": ("D05.SI", "O39.SI"),
+    "SG Banks: D05.SI (DBS) vs U11.SI (UOB)": ("D05.SI", "U11.SI"),
+    "SG Industrial REITs: A17U.SI (CLAR) vs M44U.SI (MLT)": ("A17U.SI", "M44U.SI"),
+    "SG Retail/Comm REITs: C38U.SI (CICT) vs N2IU.SI (MPACT)": ("C38U.SI", "N2IU.SI"),
+    "SG Telcos/Transport: Z74.SI (Singtel) vs C6L.SI (SIA)": ("Z74.SI", "C6L.SI"),
+}
 
 # --- 1. PAIR & CAPITAL INPUT BOX ---
 with st.container(border=True):
@@ -30,44 +59,32 @@ with st.container(border=True):
 
   preset = st.selectbox(
       "Quick Presets (or choose 'Custom' below):",
-      [
-          "Custom",
-          "US Beverages: KO vs PEP",
-          "US Payments: V vs MA",
-          "US Chips: NVDA vs AMD",
-          "SG Banks: D05.SI (DBS) vs O39.SI (OCBC)",
-          "SG Telcos/Transport: Z74.SI (Singtel) vs C6L.SI (SIA)",
-      ],
+      ["Custom"] + list(PRESET_MAP.keys()),
   )
+  default_a, default_b = PRESET_MAP.get(preset, ("KO", "PEP"))
 
-  preset_map = {
-      "US Beverages: KO vs PEP": ("KO", "PEP"),
-      "US Payments: V vs MA": ("V", "MA"),
-      "US Chips: NVDA vs AMD": ("NVDA", "AMD"),
-      "SG Banks: D05.SI (DBS) vs O39.SI (OCBC)": ("D05.SI", "O39.SI"),
-      "SG Telcos/Transport: Z74.SI (Singtel) vs C6L.SI (SIA)": (
-          "Z74.SI",
-          "C6L.SI",
-      ),
-  }
-  default_a, default_b = preset_map.get(preset, ("KO", "PEP"))
+  col1, col2, col3, col4, col5 = st.columns([1.1, 1.1, 0.9, 0.9, 0.9])
+  ticker_a = col1.text_input("Stock A Ticker", value=default_a).strip().upper()
+  ticker_b = col2.text_input("Stock B Ticker", value=default_b).strip().upper()
+  capital_sgd = col3.number_input("Capital (S$)", min_value=50.0, value=300.0, step=50.0)
+  fee_per_order = col4.number_input(
+      "Fee / Order ($)",
+      min_value=0.0,
+      value=1.00,
+      step=0.25,
+      help="Commission per single buy/sell order in the stock's trading currency.",
+  )
+  lookback = col5.selectbox("Lookback Period", ["1y", "2y", "5y"], index=0)
 
-  col1, col2, col3, col4 = st.columns([1.2, 1.2, 1, 1])
-  ticker_a = (
-      col1.text_input("Stock A Ticker", value=default_a).strip().upper()
-  )
-  ticker_b = (
-      col2.text_input("Stock B Ticker", value=default_b).strip().upper()
-  )
-  capital_sgd = col3.number_input(
-      "Capital (S$)", min_value=50.0, value=300.0, step=50.0
-  )
-  lookback = col4.selectbox("Lookback Period", ["1y", "2y", "5y"], index=0)
-
-  include_industry = st.checkbox(
-      "Include Industry Peer Median Benchmark (adds ~5–10s to fetch sector"
-      " peers)",
+  c_opt1, c_opt2 = st.columns([2, 1])
+  include_industry = c_opt1.checkbox(
+      "Include Industry Peer Median Benchmark (adds ~5–10s to fetch sector peers)",
       value=True,
+  )
+  allow_fractional = c_opt2.checkbox(
+      "Allow fractional shares",
+      value=True,
+      help="Uncheck to inspect whole-share rounding impact on small SGD budgets.",
   )
 
   run_btn = st.button(
@@ -76,6 +93,18 @@ with st.container(border=True):
       use_container_width=True,
   )
 
+# --- SESSION STATE ---
+st.session_state.setdefault("last_run", None)
+st.session_state.setdefault("use_custom_rt_fee", False)
+st.session_state.setdefault("show_fee_breakdown", False)
+st.session_state.setdefault("calc_comm_per_order", float(fee_per_order))
+st.session_state.setdefault("calc_platform_per_order", 0.0)
+st.session_state.setdefault("calc_pct_bps", 0.0)
+st.session_state.setdefault("calc_fx_fee", 0.0)
+st.session_state.setdefault("calc_short_apr_pct", 0.0)
+st.session_state.setdefault("calc_hold_days", 15)
+st.session_state.setdefault("calc_rt_fee_override", float(fee_per_order * 4.0))
+st.session_state.setdefault("calc_borrow_override", 0.0)
 
 # --- HELPER FUNCTIONS ---
 @st.cache_data(ttl=3600)
@@ -90,7 +119,6 @@ def get_pair_data(t_a, t_b, period):
 
 
 def calculate_half_life(spread_series):
-  """Calculate expected mean-reversion half-life in trading days via Ornstein-Uhlenbeck regression."""
   lag = spread_series.shift(1).dropna()
   delta = spread_series.diff().dropna()
   lag, delta = lag.align(delta, join="inner")
@@ -106,7 +134,11 @@ def calculate_half_life(spread_series):
 @st.cache_data(ttl=3600)
 def get_financials(ticker):
   t = yf.Ticker(ticker)
-  return t.income_stmt, t.balance_sheet, t.cashflow, t.info
+  try:
+    info = t.info or {}
+  except Exception:
+    info = {}
+  return t.income_stmt, t.balance_sheet, t.cashflow, info
 
 
 def get_sector_peers(info, ticker_a, ticker_b):
@@ -122,14 +154,14 @@ def get_sector_peers(info, ticker_a, ticker_b):
       peers = ["Z74.SI", "C6L.SI", "S68.SI", "BN4.SI"]
   else:
     sector_peers = {
-        "Consumer Defensive": ["KO", "PEP", "MNST", "KDP", "PG"],
-        "Financial Services": ["V", "MA", "AXP", "JPM", "PYPL"],
-        "Technology": ["NVDA", "AMD", "INTC", "AVGO", "QCOM"],
-        "Consumer Cyclical": ["AMZN", "HD", "MCD", "NKE", "SBUX"],
-        "Healthcare": ["JNJ", "UNH", "PFE", "ABBV", "MRK"],
-        "Communication Services": ["GOOGL", "META", "DIS", "NFLX", "TMUS"],
+        "Consumer Defensive": ["KO", "PEP", "WMT", "TGT", "PG"],
+        "Financial Services": ["V", "MA", "JPM", "BAC", "AXP"],
+        "Technology": ["NVDA", "AMD", "INTC", "AVGO", "MSFT"],
+        "Consumer Cyclical": ["HD", "LOW", "MCD", "YUM", "AMZN"],
+        "Healthcare": ["JNJ", "PFE", "UNH", "ABBV", "MRK"],
+        "Communication Services": ["T", "VZ", "GOOGL", "META", "TMUS"],
         "Energy": ["XOM", "CVX", "COP", "SLB", "EOG"],
-        "Industrials": ["CAT", "HON", "UPS", "GE", "BA"],
+        "Industrials": ["UNP", "CSX", "UPS", "FDX", "CAT"],
     }
     peers = sector_peers.get(sector, ["AAPL", "MSFT", "GOOGL", "AMZN"])
 
@@ -154,19 +186,32 @@ def safe_div(num, den):
   return num / den
 
 
+def get_statement_meta(inc, info):
+  ccy = (info or {}).get("financialCurrency") or (info or {}).get("currency") or "N/A"
+  period_str = "N/A"
+  if inc is not None and not inc.empty:
+    col = inc.columns[0]
+    period_str = col.strftime("%Y-%m-%d") if hasattr(col, "strftime") else str(col)
+  return ccy, period_str
+
+
+def is_fin_or_reit(ticker, info):
+  sector = (info or {}).get("sector", "")
+  sgx_fin_reit = (
+      "D05.SI", "O39.SI", "U11.SI",
+      "A17U.SI", "M44U.SI", "C38U.SI", "N2IU.SI",
+  )
+  return any(s in sector for s in ("Financial", "Real Estate")) or ticker in sgx_fin_reit
+
+
 def compute_tiered_ratios(inc, bs, cf, info):
-  """Compute 18 fundamental ratios grouped into 4 distinct priority tiers with LaTeX formulas."""
   rev = get_val(inc, ["Total Revenue", "Operating Revenue"], 0)
   cogs = get_val(inc, ["Cost Of Revenue", "Reconciled Cost Of Revenue"], 0)
   gp = get_val(inc, ["Gross Profit"], 0)
   if pd.isna(gp) and pd.notna(rev) and pd.notna(cogs):
     gp = rev - cogs
   ebit = get_val(inc, ["EBIT", "Operating Income"], 0)
-  int_exp = abs(
-      get_val(
-          inc, ["Interest Expense", "Interest Expense Non Operating"], 0
-      )
-  )
+  int_exp = abs(get_val(inc, ["Interest Expense", "Interest Expense Non Operating"], 0))
   pretax = get_val(inc, ["Pretax Income"], 0)
   tax = get_val(inc, ["Tax Provision"], 0)
   ni = get_val(inc, ["Net Income", "Net Income Common Stockholders"], 0)
@@ -179,14 +224,7 @@ def compute_tiered_ratios(inc, bs, cf, info):
   ca = get_val(bs, ["Current Assets"], 0)
   cl = get_val(bs, ["Current Liabilities"], 0)
   cl_prev = get_val(bs, ["Current Liabilities"], 1)
-  cash = get_val(
-      bs,
-      [
-          "Cash And Cash Equivalents",
-          "Cash Cash Equivalents And Short Term Investments",
-      ],
-      0,
-  )
+  cash = get_val(bs, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"], 0)
   ar = get_val(bs, ["Receivables", "Accounts Receivable"], 0)
   ar_prev = get_val(bs, ["Receivables", "Accounts Receivable"], 1)
   inv = get_val(bs, ["Inventory"], 0)
@@ -195,16 +233,10 @@ def compute_tiered_ratios(inc, bs, cf, info):
   ppe_prev = get_val(bs, ["Net PPE", "Properties"], 1)
   ta = get_val(bs, ["Total Assets"], 0)
   ta_prev = get_val(bs, ["Total Assets"], 1)
-  tl = get_val(
-      bs, ["Total Liabilities Net Minority Interest", "Total Liabilities"], 0
-  )
+  tl = get_val(bs, ["Total Liabilities Net Minority Interest", "Total Liabilities"], 0)
   td = get_val(bs, ["Total Debt"], 0)
-  eq = get_val(
-      bs, ["Stockholders Equity", "Common Stock Equity", "Total Equity"], 0
-  )
-  eq_prev = get_val(
-      bs, ["Stockholders Equity", "Common Stock Equity", "Total Equity"], 1
-  )
+  eq = get_val(bs, ["Stockholders Equity", "Common Stock Equity", "Total Equity"], 0)
+  eq_prev = get_val(bs, ["Stockholders Equity", "Common Stock Equity", "Total Equity"], 1)
   re = get_val(bs, ["Retained Earnings"], 0)
 
   avg_ta = np.nanmean([ta, ta_prev]) if pd.notna(ta) else np.nan
@@ -227,20 +259,11 @@ def compute_tiered_ratios(inc, bs, cf, info):
       if pd.notna(eq)
       else np.nan
   )
-  ocf = get_val(
-      cf,
-      ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"],
-      0,
-  )
-
-  mkt_cap = info.get("marketCap", np.nan) if info else np.nan
+  ocf = get_val(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 0)
+  mkt_cap = (info or {}).get("marketCap", np.nan)
   wc = (ca - cl) if (pd.notna(ca) and pd.notna(cl)) else np.nan
 
-  if (
-      all(pd.notna(x) for x in [wc, re, ebit, mkt_cap, rev, ta, tl])
-      and ta > 0
-      and tl > 0
-  ):
+  if all(pd.notna(x) for x in [wc, re, ebit, mkt_cap, rev, ta, tl]) and ta > 0 and tl > 0:
     z_altman = (
         1.2 * (wc / ta)
         + 1.4 * (re / ta)
@@ -254,206 +277,180 @@ def compute_tiered_ratios(inc, bs, cf, info):
   quick_num = (ca - (inv if pd.notna(inv) else 0)) if pd.notna(ca) else np.nan
 
   return [
-      {
-          "tier": "Tier 1: Distress & Solvency",
-          "name": "Altman Z-Score",
-          "val": z_altman,
-          "fmt": "{:.2f}",
-          "latex": r"Z = 1.2\frac{WC}{TA} + 1.4\frac{RE}{TA} + 3.3\frac{EBIT}{TA} + 0.6\frac{MVE}{TL} + 1.0\frac{Sales}{TA}",
-          "what": "Composite bankruptcy probability score (< 1.8 = Distress Zone, > 3.0 = Safe Zone).",
-          "why": "Never buy the cheap leg of a pair if it faces insolvency—the spread will never mean-revert.",
-          "where": "Balance Sheet (WC, RE, TA, TL), Income Statement (EBIT, Sales) & Market Cap.",
-      },
-      {
-          "tier": "Tier 1: Distress & Solvency",
-          "name": "Debt-to-Equity (D/E)",
-          "val": safe_div(td, eq),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{D/E} = \frac{\text{Total Debt}}{\text{Shareholders' Equity}}",
-          "what": "Measures financial leverage relative to shareholder capital.",
-          "why": "Heavily indebted companies suffer sharper drawdowns during interest rate or earnings shocks.",
-          "where": "Balance Sheet (Total Debt & Total Stockholders' Equity).",
-      },
-      {
-          "tier": "Tier 1: Distress & Solvency",
-          "name": "Times Interest Earned (TIE)",
-          "val": safe_div(ebit, int_exp),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{TIE} = \frac{\text{EBIT}}{\text{Interest Expense}}",
-          "what": "How many times operating profit covers annual debt interest payments.",
-          "why": "Coverage below 2.0x signals potential cash flow strain and credit downgrade risk.",
-          "where": "Income Statement (Operating Income / EBIT and Interest Expense).",
-      },
-      {
-          "tier": "Tier 1: Distress & Solvency",
-          "name": "Current Ratio (CR)",
-          "val": safe_div(ca, cl),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{CR} = \frac{\text{Current Assets}}{\text{Current Liabilities}}",
-          "what": "Short-term liquidity cushion to pay obligations due within 12 months.",
-          "why": "A sudden drop below 1.0x indicates tightening working capital.",
-          "where": "Balance Sheet (Total Current Assets & Total Current Liabilities).",
-      },
-      {
-          "tier": "Tier 1: Distress & Solvency",
-          "name": "Quick Ratio (QR)",
-          "val": safe_div(quick_num, cl),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{QR} = \frac{\text{Current Assets} - \text{Inventory}}{\text{Current Liabilities}}",
-          "what": "Acid-test liquidity excluding inventory that might be slow to liquidate.",
-          "why": "Shows whether the company can survive an immediate demand freeze without selling stock.",
-          "where": "Balance Sheet (Current Assets, Inventory & Current Liabilities).",
-      },
-      {
-          "tier": "Tier 2: Core Operating Profitability",
-          "name": "RNOA (Return on Net Op. Assets)",
-          "val": safe_div(nopat, noa) * 100,
-          "fmt": "{:.1f}%",
-          "latex": r"\text{RNOA} = \frac{\text{NOPAT}}{\text{Net Operating Assets (NOA)}}",
-          "what": "Operating return generated strictly by core business assets (excluding cash & debt).",
-          "why": "Strips out capital structure differences so you compare pure operational strength across rivals.",
-          "where": "Income Statement (EBIT, Tax) & Balance Sheet (Assets, Cash, Liabilities, Debt).",
-      },
-      {
-          "tier": "Tier 2: Core Operating Profitability",
-          "name": "ROIC / ROCE (Capital Return)",
-          "val": safe_div(nopat, ic) * 100,
-          "fmt": "{:.1f}%",
-          "latex": r"\text{ROIC} = \frac{\text{NOPAT}}{\text{Total Debt} + \text{Equity} - \text{Cash}}",
-          "what": "Return generated on all debt and equity capital invested in the business.",
-          "why": "Measures sustainable economic moat; consistently higher ROIC justifies a valuation premium.",
-          "where": "Income Statement (NOPAT) & Balance Sheet (Debt, Equity, Cash).",
-      },
-      {
-          "tier": "Tier 2: Core Operating Profitability",
-          "name": "NOPAT (Net Op. Profit After Tax)",
-          "val": nopat / 1e6 if pd.notna(nopat) else np.nan,
-          "fmt": "${:,.0f}M",
-          "latex": r"\text{NOPAT} = \text{EBIT} \times (1 - \text{Effective Tax Rate})",
-          "what": "Unlevered operating profit after taxes, ignoring interest income or expense.",
-          "why": "Shows raw operational earnings power on an apples-to-apples basis.",
-          "where": "Income Statement (EBIT, Tax Provision & Pretax Income).",
-      },
-      {
-          "tier": "Tier 2: Core Operating Profitability",
-          "name": "NOPM (Net Op. Profit Margin)",
-          "val": safe_div(nopat, rev) * 100,
-          "fmt": "{:.1f}%",
-          "latex": r"\text{NOPM} = \frac{\text{NOPAT}}{\text{Total Revenue}}",
-          "what": "Percentage of revenue converted into unlevered after-tax operating profit.",
-          "why": "Highlights pure pricing power and cost control independent of debt load.",
-          "where": "Income Statement (NOPAT & Total Revenue).",
-      },
-      {
-          "tier": "Tier 2: Core Operating Profitability",
-          "name": "ROE (Return on Equity)",
-          "val": safe_div(ni, avg_eq) * 100,
-          "fmt": "{:.1f}%",
-          "latex": r"\text{ROE} = \frac{\text{Net Income}}{\text{Average Shareholders' Equity}}",
-          "what": "Bottom-line profit earned per dollar of shareholders' equity.",
-          "why": "Widely tracked by institutional investors, though it can be inflated by high debt.",
-          "where": "Income Statement (Net Income) & Balance Sheet (Stockholders' Equity).",
-      },
-      {
-          "tier": "Tier 2: Core Operating Profitability",
-          "name": "ROA (Return on Assets)",
-          "val": safe_div(ni, avg_ta) * 100,
-          "fmt": "{:.1f}%",
-          "latex": r"\text{ROA} = \frac{\text{Net Income}}{\text{Average Total Assets}}",
-          "what": "Net profit generated per dollar of total balance sheet assets.",
-          "why": "Reveals overall asset productivity before leverage amplification.",
-          "where": "Income Statement (Net Income) & Balance Sheet (Total Assets).",
-      },
-      {
-          "tier": "Tier 3: Margin & Cash Generation",
-          "name": "Gross Profit Margin (GPM)",
-          "val": safe_div(gp, rev) * 100,
-          "fmt": "{:.1f}%",
-          "latex": r"\text{GPM} = \frac{\text{Revenue} - \text{COGS}}{\text{Revenue}}",
-          "what": "Direct product markup left after subtracting Cost of Goods Sold.",
-          "why": "Diverging GPM between two competitors often signals one is losing pricing power or facing input inflation.",
-          "where": "Income Statement (Gross Profit, Total Revenue & Cost of Revenue).",
-      },
-      {
-          "tier": "Tier 3: Margin & Cash Generation",
-          "name": "Net Profit Margin (PM)",
-          "val": safe_div(ni, rev) * 100,
-          "fmt": "{:.1f}%",
-          "latex": r"\text{PM} = \frac{\text{Net Income}}{\text{Total Revenue}}",
-          "what": "Final bottom-line profit retained from each dollar of sales.",
-          "why": "Summarizes total cost discipline across production, overhead, interest, and taxes.",
-          "where": "Income Statement (Net Income & Total Revenue).",
-      },
-      {
-          "tier": "Tier 3: Margin & Cash Generation",
-          "name": "OCFCL (Op. Cash Flow / Curr. Liab.)",
-          "val": safe_div(ocf, avg_cl),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{OCFCL} = \frac{\text{Operating Cash Flow}}{\text{Average Current Liabilities}}",
-          "what": "Real cash generated from operations relative to short-term liabilities.",
-          "why": "Detects accounting earnings quality—if profits rise while OCFCL falls, earnings may be aggressive.",
-          "where": "Cash Flow Statement (Operating Cash Flow) & Balance Sheet (Current Liabilities).",
-      },
-      {
-          "tier": "Tier 4: Asset Turnover & Efficiency",
-          "name": "NOAT (Net Op. Asset Turnover)",
-          "val": safe_div(rev, noa),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{NOAT} = \frac{\text{Total Revenue}}{\text{Net Operating Assets (NOA)}}",
-          "what": "Sales generated per dollar of net operating capital deployed.",
-          "why": "Pairs with NOPM (RNOA = NOPM × NOAT) to show if returns come from high margins or fast volume.",
-          "where": "Income Statement (Total Revenue) & Balance Sheet (NOA).",
-      },
-      {
-          "tier": "Tier 4: Asset Turnover & Efficiency",
-          "name": "ART (Accts Receivable Turnover)",
-          "val": safe_div(rev, avg_ar),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{ART} = \frac{\text{Total Revenue}}{\text{Average Accounts Receivable}}",
-          "what": "How many times per year the company collects its average customer receivables.",
-          "why": "A sharp drop in ART can warn of channel stuffing or customers struggling to pay.",
-          "where": "Income Statement (Total Revenue) & Balance Sheet (Accounts Receivable).",
-      },
-      {
-          "tier": "Tier 4: Asset Turnover & Efficiency",
-          "name": "INVT (Inventory Turnover)",
-          "val": safe_div(cogs, avg_inv),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{INVT} = \frac{\text{COGS}}{\text{Average Inventory}}",
-          "what": "How quickly inventory is sold and replaced over a year.",
-          "why": "Slowing turnover ahead of a rival often precedes margin-crushing clearance discounts.",
-          "where": "Income Statement (Cost of Revenue) & Balance Sheet (Inventory).",
-      },
-      {
-          "tier": "Tier 4: Asset Turnover & Efficiency",
-          "name": "PPET (PP&E Turnover)",
-          "val": safe_div(rev, avg_ppe),
-          "fmt": "{:.2f}x",
-          "latex": r"\text{PPET} = \frac{\text{Total Revenue}}{\text{Average Net PP\&E}}",
-          "what": "Revenue produced per dollar of physical property, plant, and equipment.",
-          "why": "Measures factory, store, or infrastructure utilization efficiency.",
-          "where": "Income Statement (Total Revenue) & Balance Sheet (Net PP&E).",
-      },
+      {"tier": "Tier 1: Distress & Solvency", "name": "Altman Z-Score", "val": z_altman, "fmt": "{:.2f}", "dir": "high",
+       "latex": r"Z = 1.2\frac{WC}{TA} + 1.4\frac{RE}{TA} + 3.3\frac{EBIT}{TA} + 0.6\frac{MVE}{TL} + 1.0\frac{Sales}{TA}",
+       "what": "Bankruptcy score (<1.8 distress, >3.0 safe; guarded for banks/REITs).", "why": "Avoid insolvency traps in the long leg."},
+      {"tier": "Tier 1: Distress & Solvency", "name": "Debt-to-Equity (D/E)", "val": safe_div(td, eq), "fmt": "{:.2f}x", "dir": "peer_low",
+       "latex": r"\text{D/E} = \frac{\text{Total Debt}}{\text{Shareholders' Equity}}",
+       "what": "Leverage relative to equity.", "why": "High debt amplifies rate-shock drawdowns."},
+      {"tier": "Tier 1: Distress & Solvency", "name": "Times Interest Earned (TIE)", "val": safe_div(ebit, int_exp), "fmt": "{:.2f}x", "dir": "high",
+       "latex": r"\text{TIE} = \frac{\text{EBIT}}{\text{Interest Expense}}",
+       "what": "Operating profit coverage of interest.", "why": "Below 1.5x–2.0x flags refinancing stress."},
+      {"tier": "Tier 1: Distress & Solvency", "name": "Current Ratio (CR)", "val": safe_div(ca, cl), "fmt": "{:.2f}x", "dir": "high",
+       "latex": r"\text{CR} = \frac{\text{Current Assets}}{\text{Current Liabilities}}",
+       "what": "Short-term liquidity cushion.", "why": "Guards against working-capital squeezes."},
+      {"tier": "Tier 1: Distress & Solvency", "name": "Quick Ratio (QR)", "val": safe_div(quick_num, cl), "fmt": "{:.2f}x", "dir": "high",
+       "latex": r"\text{QR} = \frac{\text{Current Assets} - \text{Inventory}}{\text{Current Liabilities}}",
+       "what": "Liquidity excluding inventory.", "why": "Tests near-term cash resilience."},
+      {"tier": "Tier 2: Core Operating Profitability", "name": "RNOA (Return on Net Op. Assets)", "val": safe_div(nopat, noa) * 100, "fmt": "{:.1f}%", "dir": "peer_high",
+       "latex": r"\text{RNOA} = \frac{\text{NOPAT}}{\text{NOA}}",
+       "what": "Core operating asset return.", "why": "Strips financing mix across rivals."},
+      {"tier": "Tier 2: Core Operating Profitability", "name": "ROIC / ROCE (Capital Return)", "val": safe_div(nopat, ic) * 100, "fmt": "{:.1f}%", "dir": "peer_high",
+       "latex": r"\text{ROIC} = \frac{\text{NOPAT}}{\text{Debt} + \text{Equity} - \text{Cash}}",
+       "what": "Return on invested capital.", "why": "Proxies moat durability."},
+      {"tier": "Tier 2: Core Operating Profitability", "name": "NOPAT (Net Op. Profit After Tax)", "val": nopat / 1e6 if pd.notna(nopat) else np.nan, "fmt": "{:,.0f}M", "dir": "peer_high",
+       "latex": r"\text{NOPAT} = \text{EBIT}(1 - t)",
+       "what": "Unlevered after-tax operating profit.", "why": "Apples-to-apples operating scale."},
+      {"tier": "Tier 2: Core Operating Profitability", "name": "NOPM (Net Op. Profit Margin)", "val": safe_div(nopat, rev) * 100, "fmt": "{:.1f}%", "dir": "peer_high",
+       "latex": r"\text{NOPM} = \frac{\text{NOPAT}}{\text{Revenue}}",
+       "what": "Operating profit per revenue unit.", "why": "Captures pricing power and overhead."},
+      {"tier": "Tier 2: Core Operating Profitability", "name": "ROE (Return on Equity)", "val": safe_div(ni, avg_eq) * 100, "fmt": "{:.1f}%", "dir": "peer_high",
+       "latex": r"\text{ROE} = \frac{\text{Net Income}}{\text{Avg Equity}}",
+       "what": "Equity return (can be debt-boosted).", "why": "Key benchmark for banks & equity holders."},
+      {"tier": "Tier 2: Core Operating Profitability", "name": "ROA (Return on Assets)", "val": safe_div(ni, avg_ta) * 100, "fmt": "{:.1f}%", "dir": "peer_high",
+       "latex": r"\text{ROA} = \frac{\text{Net Income}}{\text{Avg Assets}}",
+       "what": "Net profit per unit of assets.", "why": "Checks overall asset productivity."},
+      {"tier": "Tier 3: Margin & Cash Generation", "name": "Gross Profit Margin (GPM)", "val": safe_div(gp, rev) * 100, "fmt": "{:.1f}%", "dir": "peer_high",
+       "latex": r"\text{GPM} = \frac{\text{Revenue} - \text{COGS}}{\text{Revenue}}",
+       "what": "Direct product markup.", "why": "Divergence signals input/pricing shifts."},
+      {"tier": "Tier 3: Margin & Cash Generation", "name": "Net Profit Margin (PM)", "val": safe_div(ni, rev) * 100, "fmt": "{:.1f}%", "dir": "peer_high",
+       "latex": r"\text{PM} = \frac{\text{Net Income}}{\text{Revenue}}",
+       "what": "Bottom-line margin.", "why": "Summarizes full cost discipline."},
+      {"tier": "Tier 3: Margin & Cash Generation", "name": "OCFCL (Op. Cash Flow / Curr. Liab.)", "val": safe_div(ocf, avg_cl), "fmt": "{:.2f}x", "dir": "high",
+       "latex": r"\text{OCFCL} = \frac{\text{OCF}}{\text{Avg Curr. Liab.}}",
+       "what": "Operating cash vs short-term debt.", "why": "Tests earnings cash backing."},
+      {"tier": "Tier 4: Asset Turnover & Efficiency", "name": "NOAT (Net Op. Asset Turnover)", "val": safe_div(rev, noa), "fmt": "{:.2f}x", "dir": "peer_high",
+       "latex": r"\text{NOAT} = \frac{\text{Revenue}}{\text{NOA}}",
+       "what": "Sales per net operating asset.", "why": "Pairs with NOPM to drive RNOA."},
+      {"tier": "Tier 4: Asset Turnover & Efficiency", "name": "ART (Accts Receivable Turnover)", "val": safe_div(rev, avg_ar), "fmt": "{:.2f}x", "dir": "peer_high",
+       "latex": r"\text{ART} = \frac{\text{Revenue}}{\text{Avg AR}}",
+       "what": "Receivable collection pace.", "why": "Drops can warn of billing/credit strain."},
+      {"tier": "Tier 4: Asset Turnover & Efficiency", "name": "INVT (Inventory Turnover)", "val": safe_div(cogs, avg_inv), "fmt": "{:.2f}x", "dir": "peer_high",
+       "latex": r"\text{INVT} = \frac{\text{COGS}}{\text{Avg Inventory}}",
+       "what": "Inventory sell-through speed.", "why": "Slowdowns can precede markdowns."},
+      {"tier": "Tier 4: Asset Turnover & Efficiency", "name": "PPET (PP&E Turnover)", "val": safe_div(rev, avg_ppe), "fmt": "{:.2f}x", "dir": "peer_high",
+       "latex": r"\text{PPET} = \frac{\text{Revenue}}{\text{Avg Net PP\&E}}",
+       "what": "Revenue per physical asset.", "why": "Tracks capex utilization."},
   ]
+
+
+def classify_cell(metric_name, val, direction, peer_med, is_fin_reit):
+  if pd.isna(val):
+    return "grey"
+  if metric_name == "Altman Z-Score":
+    return "grey" if is_fin_reit else ("green" if val >= 3.0 else ("red" if val < 1.8 else "grey"))
+  if metric_name == "Times Interest Earned (TIE)":
+    return "green" if val >= 3.0 else ("red" if val < 1.5 else "grey")
+  if metric_name in ("Current Ratio (CR)", "Quick Ratio (QR)", "OCFCL (Op. Cash Flow / Curr. Liab.)"):
+    return "grey" if is_fin_reit else ("green" if val >= 1.2 else ("red" if val < 0.8 else "grey"))
+  if metric_name == "Debt-to-Equity (D/E)" and is_fin_reit:
+    return "grey"
+  if pd.notna(peer_med) and peer_med != 0:
+    ratio = val / abs(peer_med)
+    if direction == "peer_low":
+      return "green" if ratio <= 0.85 else ("red" if ratio >= 1.25 else "grey")
+    return "green" if ratio >= 1.15 else ("red" if ratio <= 0.80 else "grey")
+  return "grey"
+
+
+def style_tier_df(df, meta_list, ticker_a, ticker_b, peer_medians, fin_a, fin_b):
+  color_map = {
+      "green": "background-color: rgba(15, 157, 88, 0.18); color: #0f7a46; font-weight: 600;",
+      "red": "background-color: rgba(219, 68, 55, 0.18); color: #a8281c; font-weight: 600;",
+      "grey": "background-color: rgba(128, 128, 128, 0.12); color: #5f6368;",
+  }
+  styles = pd.DataFrame("", index=df.index, columns=df.columns)
+  for r_idx, meta in enumerate(meta_list):
+    med = peer_medians[r_idx] if peer_medians is not None else np.nan
+    for col, is_fin in [(ticker_a, fin_a), (ticker_b, fin_b)]:
+      if col in df.columns:
+        tag = classify_cell(meta["name"], meta["val_a" if col == ticker_a else "val_b"], meta["dir"], med, is_fin)
+        styles.loc[r_idx, col] = color_map[tag]
+  return df.style.apply(lambda _: styles, axis=None)
+
+
+def compute_valuation_snapshot(cf, info, r_disc=0.10, g_term=0.03):
+  ocf = get_val(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 0)
+  capex_raw = get_val(cf, ["Capital Expenditure"], 0)
+  capex = abs(capex_raw) if pd.notna(capex_raw) else np.nan
+  fcf = (ocf - capex) if (pd.notna(ocf) and pd.notna(capex)) else np.nan
+
+  info = info or {}
+  mkt_cap = info.get("marketCap", np.nan)
+  pe_trailing = info.get("trailingPE", np.nan)
+  pe_forward = info.get("forwardPE", np.nan)
+
+  # Guard against yfinance returning dividendYield already in percentage units
+  div_raw = info.get("dividendYield", np.nan)
+  price = info.get("currentPrice") or info.get("regularMarketPrice", np.nan)
+  if pd.notna(div_raw):
+    div_yield_pct = float(div_raw * 100.0) if div_raw < 0.25 else float(div_raw)
+  else:
+    div_rate = info.get("dividendRate", np.nan)
+    div_yield_pct = (div_rate / price * 100.0) if (pd.notna(div_rate) and pd.notna(price) and price > 0) else np.nan
+
+  low_52 = info.get("fiftyTwoWeekLow", np.nan)
+  high_52 = info.get("fiftyTwoWeekHigh", np.nan)
+  target_mean = info.get("targetMeanPrice", np.nan)
+  target_low = info.get("targetLowPrice", np.nan)
+  target_high = info.get("targetHighPrice", np.nan)
+  rec_key = (info.get("recommendationKey") or "N/A").replace("_", " ").title()
+  short_name = info.get("shortName") or ""
+
+  fcf_yield = safe_div(fcf, mkt_cap) * 100 if (pd.notna(fcf) and pd.notna(mkt_cap) and mkt_cap > 0) else np.nan
+  spread_rg = r_disc - g_term
+  implied_val_m = (fcf * (1 + g_term) / spread_rg) / 1e6 if (pd.notna(fcf) and fcf > 0 and spread_rg > 0.01) else np.nan
+  mkt_cap_m = mkt_cap / 1e6 if pd.notna(mkt_cap) else np.nan
+  implied_upside_pct = ((implied_val_m - mkt_cap_m) / mkt_cap_m * 100) if (pd.notna(implied_val_m) and pd.notna(mkt_cap_m) and mkt_cap_m > 0) else np.nan
+
+  street_upside_pct = (
+      (target_mean - price) / price * 100.0
+      if (pd.notna(target_mean) and pd.notna(price) and price > 0)
+      else np.nan
+  )
+
+  return {
+      "short_name": short_name,
+      "fcf_m": fcf / 1e6 if pd.notna(fcf) else np.nan,
+      "fcf_yield": fcf_yield,
+      "pe_trailing": pe_trailing,
+      "pe_forward": pe_forward,
+      "div_yield_pct": div_yield_pct,
+      "implied_upside_pct": implied_upside_pct,
+      "price": price,
+      "low_52": low_52,
+      "high_52": high_52,
+      "target_mean": target_mean,
+      "target_low": target_low,
+      "target_high": target_high,
+      "street_upside_pct": street_upside_pct,
+      "rec_key": rec_key,
+  }
+
+
+def plot_price_target_bar(ticker, snap, ccy_sym):
+  fig = go.Figure()
+  if pd.notna(snap["low_52"]) and pd.notna(snap["high_52"]):
+    fig.add_trace(go.Scatter(x=[snap["low_52"], snap["high_52"]], y=[ticker, ticker], mode="lines",
+                             line=dict(color="#9aa0a6", width=8), name="52W Range"))
+  if pd.notna(snap["price"]):
+    fig.add_trace(go.Scatter(x=[snap["price"]], y=[ticker], mode="markers",
+                             marker=dict(color="#1a73e8", size=14), name="Current"))
+  if pd.notna(snap["target_mean"]):
+    fig.add_trace(go.Scatter(x=[snap["target_mean"]], y=[ticker], mode="markers",
+                             marker=dict(color="#0f9d58", size=14, symbol="diamond"), name="Target (Context)"))
+  fig.update_layout(height=150, margin=dict(l=20, r=20, t=25, b=25),
+                    legend=dict(orientation="h", y=1.25), xaxis_title=f"Price ({ccy_sym})")
+  return fig
 
 
 def compute_forecasts(inc, bs):
-  revs = [
-      get_val(inc, ["Total Revenue", "Operating Revenue"], i)
-      for i in range(min(3, inc.shape[1]))
-  ]
+  revs = [get_val(inc, ["Total Revenue", "Operating Revenue"], i) for i in range(min(3, inc.shape[1]))]
   revs = [r for r in revs if pd.notna(r) and r > 0]
   if not revs:
     return None
-
   latest_rev = revs[0]
-  if len(revs) >= 2:
-    n_years = len(revs) - 1
-    cagr = (revs[0] / revs[-1]) ** (1.0 / n_years) - 1.0
-    growth_rate = float(np.clip(cagr, -0.15, 0.35))
-  else:
-    growth_rate = 0.05
-
+  growth_rate = float(np.clip((revs[0] / revs[-1]) ** (1.0 / (len(revs) - 1)) - 1.0, -0.15, 0.35)) if len(revs) >= 2 else 0.05
   fwd_rev = latest_rev * (1.0 + growth_rate)
 
   opex_ratios = []
@@ -466,9 +463,7 @@ def compute_forecasts(inc, bs):
         opex_i = r_i - ebit_i
     if pd.notna(r_i) and pd.notna(opex_i) and r_i > 0:
       opex_ratios.append(opex_i / r_i)
-
   avg_opex_pct = float(np.mean(opex_ratios)) if opex_ratios else np.nan
-  fwd_opex = fwd_rev * avg_opex_pct if pd.notna(avg_opex_pct) else np.nan
 
   ar_ratios = []
   for i in range(min(3, min(inc.shape[1], bs.shape[1]))):
@@ -476,74 +471,53 @@ def compute_forecasts(inc, bs):
     ar_i = get_val(bs, ["Receivables", "Accounts Receivable"], i)
     if pd.notna(r_i) and pd.notna(ar_i) and r_i > 0:
       ar_ratios.append(ar_i / r_i)
-
   avg_ar_pct = float(np.mean(ar_ratios)) if ar_ratios else np.nan
-  fwd_ar = fwd_rev * avg_ar_pct if pd.notna(avg_ar_pct) else np.nan
 
   return {
       "fwd_rev": fwd_rev / 1e6,
       "growth_pct": growth_rate * 100,
-      "fwd_opex": fwd_opex / 1e6 if pd.notna(fwd_opex) else np.nan,
+      "fwd_opex": (fwd_rev * avg_opex_pct) / 1e6 if pd.notna(avg_opex_pct) else np.nan,
       "opex_pct": avg_opex_pct * 100 if pd.notna(avg_opex_pct) else np.nan,
-      "fwd_ar": fwd_ar / 1e6 if pd.notna(fwd_ar) else np.nan,
+      "fwd_ar": (fwd_rev * avg_ar_pct) / 1e6 if pd.notna(avg_ar_pct) else np.nan,
       "dso_days": avg_ar_pct * 365 if pd.notna(avg_ar_pct) else np.nan,
   }
 
 
 def analyze_ticker_news(ticker):
-  pos_words = [
-      "beat", "beats", "surge", "surges", "jump", "rally", "record",
-      "growth", "upgrade", "strong", "profit", "gain", "bull",
-      "outperform", "dividend", "soar", "rise", "boost", "buy", "top",
-  ]
-  neg_words = [
-      "miss", "misses", "drop", "drops", "fall", "plunge", "lawsuit",
-      "fine", "downgrade", "weak", "loss", "cut", "bear", "slump",
-      "warn", "probe", "recall", "decline", "risk", "crash", "sell",
-  ]
-  parsed = []
-  raw_scores = []
+  pos_words = ["beat", "beats", "surge", "surges", "jump", "rally", "record", "growth", "upgrade", "strong", "profit", "gain", "bull", "outperform", "dividend", "soar", "rise", "boost", "buy", "top"]
+  neg_words = ["miss", "misses", "drop", "drops", "fall", "plunge", "lawsuit", "fine", "downgrade", "weak", "loss", "cut", "bear", "slump", "warn", "probe", "recall", "decline", "risk", "crash", "sell"]
+  parsed, raw_scores = [], []
   try:
-    news_items = yf.Ticker(ticker).news[:8]
-    for item in news_items:
+    for item in yf.Ticker(ticker).news[:8]:
       content = item.get("content", {})
       title = content.get("title") or item.get("title", "Headline")
       link = content.get("canonicalUrl", {}).get("url") or item.get("link", "#")
       t_low = title.lower()
-      s = sum(1 for w in pos_words if w in t_low) - sum(
-          1 for w in neg_words if w in t_low
-      )
-      s_clamped = max(-2, min(2, s))
-      raw_scores.append(s_clamped)
-      if s_clamped > 0:
-        tag = "🟢 Positive"
-      elif s_clamped < 0:
-        tag = "🔴 Negative"
-      else:
-        tag = "⚪ Neutral"
+      s = max(-2, min(2, sum(1 for w in pos_words if w in t_low) - sum(1 for w in neg_words if w in t_low)))
+      raw_scores.append(s)
+      tag = "🟢 Positive" if s > 0 else ("🔴 Negative" if s < 0 else "⚪ Neutral")
       parsed.append((tag, title, link))
   except Exception:
     pass
-
-  if raw_scores:
-    avg_s = float(np.mean(raw_scores))
-    bullish_pct = float(np.clip(((avg_s + 2.0) / 4.0) * 100.0, 0.0, 100.0))
-  else:
-    bullish_pct = 50.0
-
+  bullish_pct = float(np.clip(((np.mean(raw_scores) + 2.0) / 4.0) * 100.0, 0.0, 100.0)) if raw_scores else 50.0
   return parsed, bullish_pct
 
 
-# --- 2. EXECUTION ENGINE ---
+def format_stmt(df):
+  if df is None or df.empty:
+    return pd.DataFrame({"Message": ["No data"]})
+  df_clean = df.copy()
+  df_clean.columns = [c.strftime("%Y-%m-%d") if hasattr(c, "strftime") else str(c) for c in df_clean.columns]
+  return df_clean.map(lambda x: f"{x / 1e6:,.1f}M" if isinstance(x, (int, float)) and pd.notna(x) else x)
+
+
+# --- 2. EXECUTION ENGINE (WITH SESSION PERSISTENCE) ---
 if run_btn:
   if not ticker_a or not ticker_b or ticker_a == ticker_b:
     st.error("Please enter two different valid stock tickers.")
     st.stop()
 
-  with st.spinner(
-      f"Fetching prices, statements, peers & news for {ticker_a} &"
-      f" {ticker_b}..."
-  ):
+  with st.spinner(f"Fetching prices, statements, peers & news for {ticker_a} & {ticker_b}..."):
     data, usd_to_sgd = get_pair_data(ticker_a, ticker_b, lookback)
     inc_a, bs_a, cf_a, info_a = get_financials(ticker_a)
     inc_b, bs_b, cf_b, info_b = get_financials(ticker_b)
@@ -551,161 +525,176 @@ if run_btn:
     news_b, sent_score_b = analyze_ticker_news(ticker_b)
 
   if len(data) < 60:
-    st.error(
-        "Not enough overlapping price data found. Check your ticker symbols"
-        " (e.g., add '.SI' for SGX stocks)."
-    )
+    st.error("Not enough overlapping price data found. Check your ticker symbols (e.g., add '.SI' for SGX stocks).")
     st.stop()
 
-  # Cointegration, Hedge Ratio, Z-Score & Half-Life
-  coint_score, p_value, _ = coint(data["A"], data["B"])
-  X = sm.add_constant(data["B"])
-  model = sm.OLS(data["A"], X).fit()
-  hedge_ratio = float(model.params["B"])
+  st.session_state["last_run"] = {
+      "ticker_a": ticker_a, "ticker_b": ticker_b,
+      "capital_sgd": capital_sgd, "fee_per_order": fee_per_order,
+      "include_industry": include_industry, "allow_fractional": allow_fractional,
+      "data": data, "usd_to_sgd": usd_to_sgd,
+      "inc_a": inc_a, "bs_a": bs_a, "cf_a": cf_a, "info_a": info_a,
+      "inc_b": inc_b, "bs_b": bs_b, "cf_b": cf_b, "info_b": info_b,
+      "news_a": news_a, "sent_score_a": sent_score_a,
+      "news_b": news_b, "sent_score_b": sent_score_b,
+  }
 
+run = st.session_state["last_run"]
+if run:
+  ticker_a, ticker_b = run["ticker_a"], run["ticker_b"]
+  capital_sgd, fee_per_order = run["capital_sgd"], run["fee_per_order"]
+  include_industry, allow_fractional = run["include_industry"], run["allow_fractional"]
+  data, usd_to_sgd = run["data"], run["usd_to_sgd"]
+  inc_a, bs_a, cf_a, info_a = run["inc_a"], run["bs_a"], run["cf_a"], run["info_a"]
+  inc_b, bs_b, cf_b, info_b = run["inc_b"], run["bs_b"], run["cf_b"], run["info_b"]
+  news_a, sent_score_a = run["news_a"], run["sent_score_a"]
+  news_b, sent_score_b = run["news_b"], run["sent_score_b"]
+
+  _, p_value, _ = coint(data["A"], data["B"])
+  model = sm.OLS(data["A"], sm.add_constant(data["B"])).fit()
+  hedge_ratio = float(model.params["B"])
   spread = data["A"] - hedge_ratio * data["B"]
   half_life_days = calculate_half_life(spread)
   z_score = (spread - spread.rolling(30).mean()) / spread.rolling(30).std()
   latest_z = float(z_score.iloc[-1])
-  price_a = float(data["A"].iloc[-1])
-  price_b = float(data["B"].iloc[-1])
+  price_a, price_b = float(data["A"].iloc[-1]), float(data["B"].iloc[-1])
 
-  # --- 3. PLAIN-ENGLISH TRADE BLUEPRINT ---
-  st.subheader(
-      "2. Trade Blueprint (Sizing & Hold Time)",
-      anchor="2-trade-blueprint-sizing-hold-time",
+  try:
+    adf_pval = float(adfuller(spread.dropna())[1])
+  except Exception:
+    adf_pval = np.nan
+  roll_corr_30 = float(data["A"].pct_change().rolling(30).corr(data["B"].pct_change()).iloc[-1])
+
+  ccy_a, period_a = get_statement_meta(inc_a, info_a)
+  ccy_b, period_b = get_statement_meta(inc_b, info_b)
+  fin_a = is_fin_or_reit(ticker_a, info_a)
+  fin_b = is_fin_or_reit(ticker_b, info_b)
+
+  st.caption(
+      f"Data check — **{ticker_a}**: {ccy_a} (FY {period_a}) • "
+      f"**{ticker_b}**: {ccy_b} (FY {period_b}) • "
+      f"ADF spread p={adf_pval:.3f} • 30d return corr={roll_corr_30:.2f}"
   )
+  if ccy_a != ccy_b:
+    st.warning(f"⚠️ **Reporting Currency Mismatch:** {ticker_a} reports in {ccy_a} and {ticker_b} in {ccy_b}.")
+
+  # --- 2. TRADE BLUEPRINT + ROUND-TRIP FEE CALCULATOR ---
+  st.subheader("2. Trade Blueprint (Sizing & Hold Time)", anchor="2-trade-blueprint-sizing-hold-time")
 
   is_sgx = ticker_a.endswith(".SI") and ticker_b.endswith(".SI")
   currency_sym = "S$" if is_sgx else "US$"
-  deployable_cap = capital_sgd if is_sgx else (capital_sgd / usd_to_sgd)
+  gross_deployable_cap = capital_sgd if is_sgx else (capital_sgd / usd_to_sgd)
 
   weight_a = 1.0 / (1.0 + abs(hedge_ratio))
   weight_b = abs(hedge_ratio) / (1.0 + abs(hedge_ratio))
-  alloc_a = deployable_cap * weight_a
-  alloc_b = deployable_cap * weight_b
-  alloc_a_sgd = capital_sgd * weight_a
-  alloc_b_sgd = capital_sgd * weight_b
-  shares_a = alloc_a / price_a
-  shares_b = alloc_b / price_b
+  gross_alloc_b = gross_deployable_cap * weight_b
+
+  if st.session_state["use_custom_rt_fee"]:
+    round_trip_fees = float(st.session_state["calc_rt_fee_override"])
+    borrow_cost = float(st.session_state["calc_borrow_override"])
+  else:
+    round_trip_fees = float(fee_per_order * 4.0)
+    borrow_cost = 0.0
+
+  total_friction = round_trip_fees + borrow_cost
+  hurdle_pct = (total_friction / gross_deployable_cap * 100.0) if gross_deployable_cap > 0 else 0.0
+  net_deployable_cap = max(gross_deployable_cap - total_friction, 0.0)
+  net_capital_sgd = net_deployable_cap if is_sgx else (net_deployable_cap * usd_to_sgd)
+
+  alloc_a, alloc_b = net_deployable_cap * weight_a, net_deployable_cap * weight_b
+  alloc_a_sgd, alloc_b_sgd = net_capital_sgd * weight_a, net_capital_sgd * weight_b
+  shares_a = (alloc_a / price_a) if allow_fractional else np.floor(alloc_a / price_a)
+  shares_b = (alloc_b / price_b) if allow_fractional else np.floor(alloc_b / price_b)
 
   if pd.notna(half_life_days) and 1 <= half_life_days <= 180:
     hl_rounded = int(round(half_life_days))
-    hold_text = f"~{hl_rounded} to {hl_rounded * 2} trading days"
-    hl_metric = f"~{hl_rounded} days"
+    hold_text, hl_metric = f"~{hl_rounded} to {hl_rounded * 2} trading days", f"~{hl_rounded} days"
   else:
-    hold_text = "Unpredictable (spread is drifting, not mean-reverting)"
-    hl_metric = "N/A (Drifting)"
+    hold_text, hl_metric = "Unpredictable (drifting)", "N/A"
 
   with st.container(border=True):
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric(
-        "Cointegration p-value",
-        f"{p_value:.4f}",
-        delta="Valid (<0.05)" if p_value < 0.05 else "Weak (>=0.05)",
-        delta_color="normal" if p_value < 0.05 else "inverse",
-    )
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Cointegration p-value", f"{p_value:.4f}", delta="Valid (<0.05)" if p_value < 0.05 else "Weak")
     m2.metric("Current Z-Score", f"{latest_z:.2f} σ")
-    m3.metric(
-        "Typical Half-Life",
-        hl_metric,
-        help="Average trading days for the price gap to close halfway back to normal.",
-    )
-    m4.metric(
-        "Total Budget",
-        f"S${capital_sgd:.0f} ({currency_sym}{deployable_cap:.2f})",
-        help=f"1 USD ≈ {usd_to_sgd:.2f} SGD",
-    )
+    m3.metric("Typical Half-Life", hl_metric)
+    m4.metric("Net Budget", f"S${net_capital_sgd:.0f} ({currency_sym}{net_deployable_cap:.2f})")
+    m5.metric("Total Friction Hurdle", f"{currency_sym}{total_friction:.2f} ({hurdle_pct:.1f}%)")
+
+    b_fee, b_calc, b_status = st.columns([1.15, 1.0, 2.85])
+    if b_fee.button("Round-Trip Fee", use_container_width=True):
+      st.session_state["show_fee_breakdown"] = not st.session_state["show_fee_breakdown"]
+
+    with b_calc.popover("Calculator", use_container_width=True):
+      c_comm = st.number_input(f"Commission / order ({currency_sym})", min_value=0.0, step=0.25, value=float(st.session_state["calc_comm_per_order"]))
+      c_plat = st.number_input(f"Platform / clearing / order ({currency_sym})", min_value=0.0, step=0.25, value=float(st.session_state["calc_platform_per_order"]))
+      c_bps = st.number_input("Extra leg fee (bps)", min_value=0.0, step=1.0, value=float(st.session_state["calc_pct_bps"]))
+      c_fx = st.number_input(f"Est. FX fee ({currency_sym})", min_value=0.0, step=0.50, value=float(st.session_state["calc_fx_fee"]))
+      c_apr = st.number_input("Short borrow (% APR)", min_value=0.0, step=0.25, value=float(st.session_state["calc_short_apr_pct"]))
+      c_days = st.number_input("Hold (trading days)", min_value=1, max_value=365, step=1, value=int(st.session_state["calc_hold_days"]))
+
+      preview_rt = 4.0 * (c_comm + c_plat) + 4.0 * gross_deployable_cap * (c_bps / 10_000.0) + c_fx
+      preview_borrow = gross_alloc_b * (c_apr / 100.0) * (c_days / 252.0)
+      st.caption(f"Preview RT: **{currency_sym}{preview_rt:.2f}** + Borrow: **{currency_sym}{preview_borrow:.2f}**")
+
+      ac1, ac2 = st.columns(2)
+      if ac1.button("Price It In", type="primary", use_container_width=True):
+        st.session_state.update({
+            "use_custom_rt_fee": True,
+            "calc_comm_per_order": c_comm, "calc_platform_per_order": c_plat,
+            "calc_pct_bps": c_bps, "calc_fx_fee": c_fx,
+            "calc_short_apr_pct": c_apr, "calc_hold_days": c_days,
+            "calc_rt_fee_override": preview_rt, "calc_borrow_override": preview_borrow,
+        })
+        st.rerun()
+      if ac2.button("Reset", use_container_width=True):
+        st.session_state["use_custom_rt_fee"] = False
+        st.rerun()
+
+    if st.session_state["use_custom_rt_fee"]:
+      b_status.success(f"Custom friction priced in: {currency_sym}{round_trip_fees:.2f} RT + {currency_sym}{borrow_cost:.2f} borrow")
+    else:
+      b_status.caption("Using default 4-leg fee estimate. Click Calculator to price in FX, bps, or short borrow.")
+
+    if st.session_state["show_fee_breakdown"]:
+      st.info(f"RT Orders: {currency_sym}{round_trip_fees:.2f} • Borrow: {currency_sym}{borrow_cost:.2f} • Gross: {currency_sym}{gross_deployable_cap:.2f} → Net: {currency_sym}{net_deployable_cap:.2f}")
 
     st.divider()
-
+    if hurdle_pct > 2.0:
+      st.warning(f"💸 **High Fee Drag ({hurdle_pct:.1f}%):** Spread must revert > {hurdle_pct:.1f}% to break even.")
     if p_value >= 0.05:
-      st.warning(
-          f"⚠️ **Statistical Warning (p = {p_value:.3f}):** These two stocks are"
-          " NOT reliably cointegrated right now. Only use the sizing below for"
-          " paper-trading practice."
-      )
+      st.warning(f"⚠️ **Weak Cointegration (p = {p_value:.3f}):** Treat sizing as paper-trading context.")
 
-    if latest_z >= 2.0:
-      st.error(
-          f"🚨 **ACTIVE TRADE SIGNAL NOW (Z = +{latest_z:.2f}σ):** {ticker_a}"
-          f" is overpriced relative to {ticker_b}."
-      )
+    if latest_z >= 0:
       short_tick, long_tick = ticker_a, ticker_b
-      short_usd, long_usd = alloc_a, alloc_b
+      short_ccy, long_ccy = alloc_a, alloc_b
       short_sgd, long_sgd = alloc_a_sgd, alloc_b_sgd
       short_sh, long_sh = shares_a, shares_b
       short_px, long_px = price_a, price_b
-    elif latest_z <= -2.0:
-      st.success(
-          f"🚨 **ACTIVE TRADE SIGNAL NOW (Z = {latest_z:.2f}σ):** {ticker_a}"
-          f" is underpriced relative to {ticker_b}."
-      )
+    else:
       long_tick, short_tick = ticker_a, ticker_b
-      long_usd, short_usd = alloc_a, alloc_b
+      long_ccy, short_ccy = alloc_a, alloc_b
       long_sgd, short_sgd = alloc_a_sgd, alloc_b_sgd
       long_sh, short_sh = shares_a, shares_b
       long_px, short_px = price_a, price_b
-    else:
-      st.info(
-          f"⏳ **WAIT MODE (Current Z = {latest_z:.2f}σ — Not at ±2.0σ yet):**"
-          " Below is your exact game plan if you enter on the current lean"
-          " (or once Z crosses ±2.0σ):"
-      )
-      if latest_z >= 0:
-        short_tick, long_tick = ticker_a, ticker_b
-        short_usd, long_usd = alloc_a, alloc_b
-        short_sgd, long_sgd = alloc_a_sgd, alloc_b_sgd
-        short_sh, long_sh = shares_a, shares_b
-        short_px, long_px = price_a, price_b
-      else:
-        long_tick, short_tick = ticker_a, ticker_b
-        long_usd, short_usd = alloc_a, alloc_b
-        long_sgd, short_sgd = alloc_a_sgd, alloc_b_sgd
-        long_sh, short_sh = shares_a, shares_b
-        long_px, short_px = price_a, price_b
 
     b1, b2, b3 = st.columns(3)
+    qty_fmt = "{:.3f}" if allow_fractional else "{:.0f}"
     with b1:
-      st.success(
-          f"### 1️⃣ BUY (Long) {long_tick}\n"
-          f"* **Amount:** **S${long_sgd:.2f}** ({currency_sym}{long_usd:.2f})\n"
-          f"* **Quantity:** ~**{long_sh:.3f} shares** @ {currency_sym}{long_px:.2f}\n"
-          f"* **Why:** This is the undervalued leg expected to bounce up."
-      )
+      st.success(f"### 1️⃣ BUY (Long) {long_tick}\n* **Amount:** S${long_sgd:.2f} ({currency_sym}{long_ccy:.2f})\n* **Qty:** ~{qty_fmt.format(long_sh)} @ {currency_sym}{long_px:.2f}")
     with b2:
-      st.error(
-          f"### 2️⃣ SHORT (Sell) {short_tick}\n"
-          f"* **Amount:** **S${short_sgd:.2f}** ({currency_sym}{short_usd:.2f})\n"
-          f"* **Quantity:** ~**{short_sh:.3f} shares** @ {currency_sym}{short_px:.2f}\n"
-          f"* **Why:** This is the overvalued leg expected to pull back."
-      )
+      st.error(f"### 2️⃣ SHORT (Sell) {short_tick}\n* **Amount:** S${short_sgd:.2f} ({currency_sym}{short_ccy:.2f})\n* **Qty:** ~{qty_fmt.format(short_sh)} @ {currency_sym}{short_px:.2f}")
     with b3:
-      st.warning(
-          f"### 3️⃣ HOLD & EXIT RULES\n"
-          f"* **Expected Hold:** **{hold_text}**\n"
-          f"* **Take Profit:** Close both legs when Z-Score returns to **0.0σ**\n"
-          f"* **Stop Loss:** Close both legs if Z-Score blows out past **±3.5σ**"
-      )
+      st.warning(f"### 3️⃣ HOLD & EXIT\n* **Hold:** {hold_text}\n* **TP:** 0.0σ • **SL:** ±3.5σ")
 
-  # --- 4. SEPARATE TIERED FUNDAMENTAL SCHEDULES WITH LATEX POPOVERS ---
-  st.subheader(
-      "3. Fundamental Health Schedules (By Priority Tier)",
-      anchor="3-fundamental-health-schedules-by-priority-tier",
-  )
-  st.caption(
-      "Click the **'📐 Formulas & What/Why Guide'** button inside each tier to"
-      " view rendered LaTeX equations, meanings, and statement sources."
-  )
+  # --- 3. TIERED FUNDAMENTAL SCHEDULES ---
+  st.subheader("3. Fundamental Health Schedules (By Priority Tier)", anchor="3-fundamental-health-schedules-by-priority-tier")
+  st.caption("Legend: 🟢 Healthy / Outperforming • ⚪ Neutral / Peer-Inline / N/A • 🔴 Stress / Lagging (banks & REITs guarded).")
 
   ratios_a = compute_tiered_ratios(inc_a, bs_a, cf_a, info_a)
   ratios_b = compute_tiered_ratios(inc_b, bs_b, cf_b, info_b)
-
   peer_medians = [np.nan] * len(ratios_a)
-  sector_label = "Industry Median"
   if include_industry:
-    peers, sector_name = get_sector_peers(info_a, ticker_a, ticker_b)
-    sector_label = f"Sector Median ({', '.join(peers)})"
+    peers, _ = get_sector_peers(info_a, ticker_a, ticker_b)
     all_peer_vals = [[] for _ in range(len(ratios_a))]
     for p_tick in peers:
       if p_tick == ticker_a:
@@ -718,264 +707,146 @@ if run_btn:
       for idx, item in enumerate(p_rats):
         if pd.notna(item["val"]):
           all_peer_vals[idx].append(item["val"])
-    peer_medians = [
-        float(np.median(vals)) if vals else np.nan for vals in all_peer_vals
-    ]
+    peer_medians = [float(np.median(v)) if v else np.nan for v in all_peer_vals]
 
-  tiers_ordered = [
-      (
-          "Tier 1: Distress & Solvency",
-          "🚨 Tier 1: Distress & Solvency (Most Critical — Bankruptcy & Debt Check)",
-      ),
-      (
-          "Tier 2: Core Operating Profitability",
-          "⚙️ Tier 2: Core Operating Profitability (Unlevered & Equity Returns)",
-      ),
-      (
-          "Tier 3: Margin & Cash Generation",
-          "💵 Tier 3: Margin & Cash Generation (Pricing Power & Cash Backing)",
-      ),
-      (
-          "Tier 4: Asset Turnover & Efficiency",
-          "🔄 Tier 4: Asset Turnover & Efficiency (Working Capital & Asset Speed)",
-      ),
-  ]
-
-  for tier_key, tier_heading in tiers_ordered:
+  for tier_key in [
+      "Tier 1: Distress & Solvency",
+      "Tier 2: Core Operating Profitability",
+      "Tier 3: Margin & Cash Generation",
+      "Tier 4: Asset Turnover & Efficiency",
+  ]:
     with st.container(border=True):
       h_col, pop_col = st.columns([3, 1.3])
-      h_col.markdown(f"#### {tier_heading}")
-
-      tier_indices = [
-          i for i, r in enumerate(ratios_a) if r["tier"] == tier_key
-      ]
-
-      with pop_col.popover(
-          "📐 Formulas & What/Why Guide", use_container_width=True
-      ):
-        st.markdown(f"### {tier_key}")
+      h_col.markdown(f"#### {tier_key}")
+      tier_indices = [i for i, r in enumerate(ratios_a) if r["tier"] == tier_key]
+      with pop_col.popover("📐 Formulas", use_container_width=True):
         for idx in tier_indices:
           item = ratios_a[idx]
           st.markdown(f"**{item['name']}**")
           st.latex(item["latex"])
-          st.markdown(
-              f"- **What:** {item['what']}\n"
-              f"- **Why:** {item['why']}\n"
-              f"- **Where to find:** {item['where']}"
-          )
-          st.divider()
+          st.caption(f"{item['what']} — {item['why']}")
 
-      tier_rows = []
+      rows, meta, meds = [], [], []
       for idx in tier_indices:
-        ra = ratios_a[idx]
-        rb = ratios_b[idx]
+        ra, rb, med = ratios_a[idx], ratios_b[idx], peer_medians[idx]
         fmt = ra["fmt"]
-        row = {
+        rows.append({
             "Metric": ra["name"],
             ticker_a: fmt.format(ra["val"]) if pd.notna(ra["val"]) else "N/A",
             ticker_b: fmt.format(rb["val"]) if pd.notna(rb["val"]) else "N/A",
-            "Quick Summary": ra["what"],
-        }
-        if include_industry:
-          med = peer_medians[idx]
-          row["Industry Median"] = fmt.format(med) if pd.notna(med) else "N/A"
-        tier_rows.append(row)
-
-      cols_order = ["Metric", ticker_a, ticker_b]
-      if include_industry:
-        cols_order.append("Industry Median")
-      cols_order.append("Quick Summary")
-
+            **({"Industry Median": fmt.format(med) if pd.notna(med) else "N/A"} if include_industry else {}),
+            "Summary": ra["what"],
+        })
+        meta.append({"name": ra["name"], "dir": ra["dir"], "val_a": ra["val"], "val_b": rb["val"]})
+        meds.append(med)
       st.dataframe(
-          pd.DataFrame(tier_rows)[cols_order],
+          style_tier_df(pd.DataFrame(rows), meta, ticker_a, ticker_b, meds if include_industry else None, fin_a, fin_b),
           use_container_width=True,
           hide_index=True,
       )
 
-  # --- 5. 1-YEAR FORWARD PROJECTIONS ---
-  st.subheader(
-      "4. 1-Year Forward Financial Projections",
-      anchor="4-1-year-forward-financial-projections",
-  )
-  fc_a = compute_forecasts(inc_a, bs_a)
-  fc_b = compute_forecasts(inc_b, bs_b)
-
+  # --- 4. FORWARD PROJECTIONS (AFTER TIER 4) ---
+  st.subheader("4. 1-Year Forward Financial Projections", anchor="4-1-year-forward-financial-projections")
+  fc_a, fc_b = compute_forecasts(inc_a, bs_a), compute_forecasts(inc_b, bs_b)
   if fc_a and fc_b:
     with st.container(border=True):
-      f_head, f_pop = st.columns([3, 1.3])
-      f_head.markdown("#### 🔮 Next Fiscal Year Driver-Based Estimates (Millions)")
-      with f_pop.popover("📐 Forecast Formulas & Logic", use_container_width=True):
-        st.markdown("**Forecasted Revenue**")
-        st.latex(r"\text{Rev}_{t+1} = \text{Rev}_t \times (1 + \text{CAGR}_{\text{hist}})")
-        st.markdown("**Forecasted Operating Expenses**")
-        st.latex(r"\text{OpEx}_{t+1} = \text{Rev}_{t+1} \times \overline{\left(\frac{\text{OpEx}}{\text{Rev}}\right)}")
-        st.markdown("**Forecasted Accounts Receivable**")
-        st.latex(r"\text{AR}_{t+1} = \text{Rev}_{t+1} \times \overline{\left(\frac{\text{AR}}{\text{Rev}}\right)}")
+      st.dataframe(pd.DataFrame([
+          {"Line Item": "Forecasted Revenue", ticker_a: f"{ccy_a} {fc_a['fwd_rev']:,.1f}M ({fc_a['growth_pct']:+.1f}%)",
+           ticker_b: f"{ccy_b} {fc_b['fwd_rev']:,.1f}M ({fc_b['growth_pct']:+.1f}%)"},
+          {"Line Item": "Forecasted OpEx", ticker_a: f"{ccy_a} {fc_a['fwd_opex']:,.1f}M ({fc_a['opex_pct']:.1f}%)" if pd.notna(fc_a["fwd_opex"]) else "N/A",
+           ticker_b: f"{ccy_b} {fc_b['fwd_opex']:,.1f}M ({fc_b['opex_pct']:.1f}%)" if pd.notna(fc_b["fwd_opex"]) else "N/A"},
+          {"Line Item": "Forecasted AR", ticker_a: f"{ccy_a} {fc_a['fwd_ar']:,.1f}M (~{fc_a['dso_days']:.0f}d)" if pd.notna(fc_a["fwd_ar"]) else "N/A",
+           ticker_b: f"{ccy_b} {fc_b['fwd_ar']:,.1f}M (~{fc_b['dso_days']:.0f}d)" if pd.notna(fc_b["fwd_ar"]) else "N/A"},
+      ]), use_container_width=True, hide_index=True)
 
-      fc_rows = [
-          {
-              "Projected Line Item": "Forecasted Revenue",
-              ticker_a: f"${fc_a['fwd_rev']:,.1f}M ({fc_a['growth_pct']:+.1f}%)",
-              ticker_b: f"${fc_b['fwd_rev']:,.1f}M ({fc_b['growth_pct']:+.1f}%)",
-          },
-          {
-              "Projected Line Item": "Forecasted Operating Expenses",
-              ticker_a: (
-                  f"${fc_a['fwd_opex']:,.1f}M ({fc_a['opex_pct']:.1f}% of Rev)"
-                  if pd.notna(fc_a["fwd_opex"])
-                  else "N/A"
-              ),
-              ticker_b: (
-                  f"${fc_b['fwd_opex']:,.1f}M ({fc_b['opex_pct']:.1f}% of Rev)"
-                  if pd.notna(fc_b["fwd_opex"])
-                  else "N/A"
-              ),
-          },
-          {
-              "Projected Line Item": "Forecasted Accounts Receivable",
-              ticker_a: (
-                  f"${fc_a['fwd_ar']:,.1f}M (~{fc_a['dso_days']:.0f} DSO days)"
-                  if pd.notna(fc_a["fwd_ar"])
-                  else "N/A"
-              ),
-              ticker_b: (
-                  f"${fc_b['fwd_ar']:,.1f}M (~{fc_b['dso_days']:.0f} DSO days)"
-                  if pd.notna(fc_b["fwd_ar"])
-                  else "N/A"
-              ),
-          },
-      ]
-      st.dataframe(pd.DataFrame(fc_rows), use_container_width=True, hide_index=True)
-  else:
-    st.info("Insufficient multi-year statement history to generate projections.")
+  # --- 5. HISTORICAL STATEMENTS ---
+  st.subheader("5. Historical Financial Statements Explorer", anchor="5-historical-financial-statements-explorer")
+  with st.expander(f"📂 Open Raw Statements ({ticker_a} vs {ticker_b})", expanded=False):
+    stmt_choice = st.radio("Statement:", ["Balance Sheet", "Income Statement", "Cash Flow Statement"], horizontal=True)
+    t1, t2 = st.tabs([f"{ticker_a}", f"{ticker_b}"])
+    t1.dataframe(format_stmt(bs_a if stmt_choice == "Balance Sheet" else inc_a if stmt_choice == "Income Statement" else cf_a), use_container_width=True)
+    t2.dataframe(format_stmt(bs_b if stmt_choice == "Balance Sheet" else inc_b if stmt_choice == "Income Statement" else cf_b), use_container_width=True)
 
-  # --- 6. EXPANDABLE HISTORICAL FINANCIAL STATEMENTS ---
-  st.subheader(
-      "5. Historical Financial Statements Explorer",
-      anchor="5-historical-financial-statements-explorer",
-  )
-  with st.expander(
-      f"📂 Open Raw Balance Sheets, Income Statements & Cash Flows ({ticker_a}"
-      f" vs {ticker_b})",
-      expanded=False,
-  ):
-    stmt_choice = st.radio(
-        "Select Statement Type:",
-        ["Balance Sheet", "Income Statement", "Cash Flow Statement"],
-        horizontal=True,
-    )
-
-    tab_a, tab_b = st.tabs([f"{ticker_a} Statements", f"{ticker_b} Statements"])
-
-    def format_stmt(df):
-      if df is None or df.empty:
-        return pd.DataFrame(
-            {"Message": ["No historical statement data available."]}
-        )
-      df_clean = df.copy()
-      df_clean.columns = [
-          col.strftime("%Y-%m-%d") if hasattr(col, "strftime") else str(col)
-          for col in df_clean.columns
-      ]
-      return df_clean.map(
-          lambda x: (
-              f"{x / 1e6:,.1f}M"
-              if isinstance(x, (int, float)) and pd.notna(x)
-              else x
-          )
-      )
-
-    with tab_a:
-      st.caption(f"All figures in Millions ({ticker_a} reporting currency)")
-      if stmt_choice == "Balance Sheet":
-        st.dataframe(format_stmt(bs_a), use_container_width=True)
-      elif stmt_choice == "Income Statement":
-        st.dataframe(format_stmt(inc_a), use_container_width=True)
-      else:
-        st.dataframe(format_stmt(cf_a), use_container_width=True)
-
-    with tab_b:
-      st.caption(f"All figures in Millions ({ticker_b} reporting currency)")
-      if stmt_choice == "Balance Sheet":
-        st.dataframe(format_stmt(bs_b), use_container_width=True)
-      elif stmt_choice == "Income Statement":
-        st.dataframe(format_stmt(inc_b), use_container_width=True)
-      else:
-        st.dataframe(format_stmt(cf_b), use_container_width=True)
-
-  # --- 7. ROLLING Z-SCORE CHART ---
-  st.subheader(
-      "6. Rolling 30-Day Spread Z-Score",
-      anchor="6-rolling-30-day-spread-z-score",
-  )
+  # --- 6. Z-SCORE CHART ---
+  st.subheader("6. Rolling 30-Day Spread Z-Score", anchor="6-rolling-30-day-spread-z-score")
   fig = go.Figure()
-  fig.add_trace(
-      go.Scatter(
-          x=z_score.index,
-          y=z_score,
-          mode="lines",
-          name="Z-Score",
-          line=dict(color="#4285F4", width=2),
-      )
-  )
+  fig.add_trace(go.Scatter(x=z_score.index, y=z_score, mode="lines", name="Z-Score", line=dict(color="#4285F4", width=2)))
   fig.add_hline(y=2.0, line_dash="dash", line_color="#DB4437", annotation_text="+2.0σ")
   fig.add_hline(y=-2.0, line_dash="dash", line_color="#0F9D58", annotation_text="-2.0σ")
   fig.add_hline(y=0.0, line_dash="dot", line_color="gray")
-  fig.update_layout(
-      height=320,
-      margin=dict(l=20, r=20, t=20, b=20),
-      yaxis_title="Standard Deviations (σ)",
-  )
+  fig.update_layout(height=320, margin=dict(l=20, r=20, t=20, b=20), yaxis_title="σ")
   st.plotly_chart(fig, use_container_width=True)
 
-  # --- 8. OVERALL MARKET SENTIMENT SCORE & HEADLINES ---
-  st.subheader(
-      "7. Overall Market Sentiment & News Breakdown",
-      anchor="7-overall-market-sentiment-news-breakdown",
-  )
+  # --- 7. VALUATION, IMPLIED EXPECTATIONS & TARGET CONTEXT (AFTER Z-SCORE) ---
+  st.subheader("7. Valuation, Implied Expectations & Target Context", anchor="7-valuation-implied-expectations-targets")
+  with st.container(border=True):
+    st.caption("Analyst targets are **context only**—never override Z-score mean-reversion exits.")
+    v1, v2 = st.columns(2)
+    r_disc = v1.slider("Illustrative Discount Rate (r)", 0.06, 0.16, 0.10, 0.005)
+    g_term = v2.slider("Illustrative Terminal Growth (g)", 0.00, 0.06, 0.03, 0.005)
+    snap_a = compute_valuation_snapshot(cf_a, info_a, r_disc, g_term)
+    snap_b = compute_valuation_snapshot(cf_b, info_b, r_disc, g_term)
 
+    val_df = pd.DataFrame([
+        {"Metric": "Trailing P/E", ticker_a: f"{snap_a['pe_trailing']:.1f}x" if pd.notna(snap_a["pe_trailing"]) else "N/A",
+         ticker_b: f"{snap_b['pe_trailing']:.1f}x" if pd.notna(snap_b["pe_trailing"]) else "N/A"},
+        {"Metric": "Forward P/E", ticker_a: f"{snap_a['pe_forward']:.1f}x" if pd.notna(snap_a["pe_forward"]) else "N/A",
+         ticker_b: f"{snap_b['pe_forward']:.1f}x" if pd.notna(snap_b["pe_forward"]) else "N/A"},
+        {"Metric": "FCF (OCF - CapEx)", ticker_a: f"{snap_a['fcf_m']:,.0f}M" if pd.notna(snap_a["fcf_m"]) else "N/A",
+         ticker_b: f"{snap_b['fcf_m']:,.0f}M" if pd.notna(snap_b["fcf_m"]) else "N/A"},
+        {"Metric": "FCF Yield", ticker_a: f"{snap_a['fcf_yield']:.1f}%" if pd.notna(snap_a["fcf_yield"]) else "N/A",
+         ticker_b: f"{snap_b['fcf_yield']:.1f}%" if pd.notna(snap_b["fcf_yield"]) else "N/A"},
+        {"Metric": "Dividend Yield", ticker_a: f"{snap_a['div_yield_pct']:.2f}%" if pd.notna(snap_a["div_yield_pct"]) else "N/A",
+         ticker_b: f"{snap_b['div_yield_pct']:.2f}%" if pd.notna(snap_b["div_yield_pct"]) else "N/A"},
+        {"Metric": "1-Stage FCF Sanity Upside", ticker_a: f"{snap_a['implied_upside_pct']:+.1f}%" if pd.notna(snap_a["implied_upside_pct"]) else "N/A",
+         ticker_b: f"{snap_b['implied_upside_pct']:+.1f}%" if pd.notna(snap_b["implied_upside_pct"]) else "N/A"},
+    ])
+    st.dataframe(val_df, use_container_width=True, hide_index=True)
+
+    p1, p2 = st.columns(2)
+    p1.plotly_chart(plot_price_target_bar(ticker_a, snap_a, ccy_a), use_container_width=True)
+    p2.plotly_chart(plot_price_target_bar(ticker_b, snap_b, ccy_b), use_container_width=True)
+
+    st.markdown("##### Analyst Consensus Summary (12-Month Context)")
+
+    def fmt_upside(pct):
+      if pd.isna(pct):
+        return "N/A"
+      return f"{pct:+.1f}%" + (" (essentially flat)" if abs(pct) < 1.5 else "")
+
+    def fmt_target(snap, ccy):
+      if pd.isna(snap["target_mean"]):
+        return "N/A"
+      if pd.notna(snap["target_low"]) and pd.notna(snap["target_high"]):
+        return f"{ccy} {snap['target_mean']:.2f} (Range: {snap['target_low']:.2f}–{snap['target_high']:.2f})"
+      return f"{ccy} {snap['target_mean']:.2f}"
+
+    name_a = f"{snap_a['short_name']} ({ticker_a})" if snap_a.get("short_name") else ticker_a
+    name_b = f"{snap_b['short_name']} ({ticker_b})" if snap_b.get("short_name") else ticker_b
+    st.dataframe(pd.DataFrame([
+        {"Metric": "Current Price", name_a: f"{ccy_a} {snap_a['price']:.2f}" if pd.notna(snap_a["price"]) else "N/A",
+         name_b: f"{ccy_b} {snap_b['price']:.2f}" if pd.notna(snap_b["price"]) else "N/A"},
+        {"Metric": "Street Consensus Target", name_a: fmt_target(snap_a, ccy_a), name_b: fmt_target(snap_b, ccy_b)},
+        {"Metric": "Implied 12-Month Upside", name_a: fmt_upside(snap_a["street_upside_pct"]), name_b: fmt_upside(snap_b["street_upside_pct"])},
+        {"Metric": "Consensus Rating", name_a: snap_a["rec_key"], name_b: snap_b["rec_key"]},
+    ]), use_container_width=True, hide_index=True)
+
+  # --- 8. SENTIMENT ---
+  st.subheader("8. Overall Market Sentiment & News Breakdown", anchor="8-overall-market-sentiment-news-breakdown")
   with st.container(border=True):
     s1, s2, s3 = st.columns(3)
     diff_sent = sent_score_a - sent_score_b
-
-    def label_mood(pct):
-      if pct >= 60:
-        return "Bullish"
-      elif pct <= 40:
-        return "Bearish"
-      return "Neutral"
-
-    s1.metric(
-        f"{ticker_a} Market Sentiment",
-        f"{sent_score_a:.0f}% ({label_mood(sent_score_a)})",
-        delta=f"{sent_score_a - 50:+.0f}% vs Neutral",
-    )
-    s2.metric(
-        f"{ticker_b} Market Sentiment",
-        f"{sent_score_b:.0f}% ({label_mood(sent_score_b)})",
-        delta=f"{sent_score_b - 50:+.0f}% vs Neutral",
-    )
-
-    if abs(diff_sent) < 5:
-      favored = "Balanced / Tied"
-      fav_delta = "No strong news bias"
-    elif diff_sent > 0:
-      favored = f"{ticker_a} Favored"
-      fav_delta = f"+{diff_sent:.0f}% more bullish than {ticker_b}"
-    else:
-      favored = f"{ticker_b} Favored"
-      fav_delta = f"+{abs(diff_sent):.0f}% more bullish than {ticker_a}"
-
-    s3.metric("Relative Sentiment Edge", favored, delta=fav_delta)
+    mood = lambda p: "Bullish" if p >= 60 else ("Bearish" if p <= 40 else "Neutral")
+    s1.metric(f"{ticker_a} Sentiment", f"{sent_score_a:.0f}% ({mood(sent_score_a)})", delta=f"{sent_score_a-50:+.0f}%")
+    s2.metric(f"{ticker_b} Sentiment", f"{sent_score_b:.0f}% ({mood(sent_score_b)})", delta=f"{sent_score_b-50:+.0f}%")
+    edge = "Balanced" if abs(diff_sent) < 5 else (f"{ticker_a} Favored" if diff_sent > 0 else f"{ticker_b} Favored")
+    s3.metric("Relative Edge", edge, delta=f"{diff_sent:+.0f}%")
 
   n1, n2 = st.columns(2)
-  for col, ticker, news_list in [
-      (n1, ticker_a, news_a),
-      (n2, ticker_b, news_b),
-  ]:
+  for col, ticker, items in [(n1, ticker_a, news_a), (n2, ticker_b, news_b)]:
     with col:
       st.markdown(f"**Recent Headlines for {ticker}**")
-      if not news_list:
+      if not items:
         st.write("No recent headlines found.")
-      for tag, title, link in news_list:
+      for tag, title, link in items:
         st.markdown(f"- **{tag}** — [{title}]({link})")
